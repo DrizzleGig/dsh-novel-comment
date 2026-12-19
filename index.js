@@ -151,15 +151,14 @@ const tools = [
           if (typeof args[key] !== "string" || !args[key].trim()) fail("bad-args", `import 缺少 ${key}`);
         }
         if (!Number.isInteger(args.sequenceNumber) || args.sequenceNumber < 1) fail("bad-args", "sequenceNumber 必须是 >=1 的整数");
-        const book = await service.importBook({ bookId: args.bookId, title: args.title });
         const chapter = await service.importChapter({
           bookId: args.bookId,
           chapterId: args.chapterId,
           sequenceNumber: args.sequenceNumber,
           title: args.chapterTitle,
           content: args.content,
-        });
-        return { book: book.bookId, chapter, revision: chapter.revision };
+        }, args.title);
+        return { book: args.bookId, chapter, revision: chapter.revision };
       }
       fail("bad-action", `未知 action：${action}`);
     }),
@@ -270,9 +269,9 @@ const tools = [
         stars: args.stars,
         chapterComment: args.chapterComment,
         segmentComments: Array.isArray(args.segments)
-          ? args.segments.slice(0, 3).map((s) => ({
+          ? args.segments.map((s) => ({
               locator: {
-                paragraphIndex: Number.isInteger(s.paragraphIndex) ? s.paragraphIndex : 0,
+                paragraphIndex: s.paragraphIndex,
                 quote: String(s.quote ?? ""),
                 prefix: String(s.prefix ?? "").slice(0, 10),
                 suffix: String(s.suffix ?? "").slice(0, 10),

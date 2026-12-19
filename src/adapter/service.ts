@@ -40,6 +40,7 @@ import {
   emptyUsage,
   generateReview,
   mergeReviewMemory,
+  locateAnchor,
   nextFatigue,
   normalizeTags,
   planNewBookSlots,
@@ -137,6 +138,29 @@ export interface QuotaSnapshot {
   limits: { global: QuotaLimits; reader: QuotaLimits };
 }
 
+function contextId(book: BookRecord | null, sequence: number): string | undefined {
+  let id: string | undefined;
+  for (const range of book?.contexts ?? []) {
+    if (range.from > sequence) break;
+    id = range.id;
+  }
+  return id;
+}
+
+interface ReviewResult {
+  rating: ChapterRating;
+  memory: ReadingMemory;
+  reviewMemory: ReviewMemory;
+  usage: QuotaSnapshot;
+  repaired: boolean;
+}
+
+interface PendingImport {
+  book: BookRecord;
+  chapter: ChapterRecord;
+  invalidate: boolean;
+}
+
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export class ReaderService {
@@ -180,20 +204,7 @@ export class ReaderService {
 
   /** 崩溃恢复：按 seq 顺序重放未完成的提交日志（记忆只前进、配额按 txId 去重） */
   async recoverJournal(): Promise<number> {
-    const runs = await listJournalRuns(this.root);
-    let recovered = 0;
-    for (const { run } of runs) {
-      try {
-        await this.withWriteLock(() => this.applyJournalRun(run));
-        recovered++;
-      } catch (error) {
-        // 应用失败（IO/数据缺失）不隔离、不丢弃：日志保留，明确报错，等人工处理
-        throw new Error(
-          `提交日志恢复失败：${run.txId}（日志保留在 journal/pending）：${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-    return recovered;
+    return this.withWriteLock(() => this.recoverJournalLocked());
   }
 
   /** 已持有写锁时使用：不再申请同一把锁，直接应用日志 */
@@ -228,8 +239,11 @@ export class ReaderService {
     if (!reader) throw new Error(`日志引用的读者不存在：${run.readerId}`);
     const memoryFile = this.readingMemoryFile(run.readerId, run.bookId);
     const current = await readJsonStrict<ReadingMemory>(memoryFile);
+    const replacingInvalidChain = run.reviewMemoryAfter?.validThrough === 1 &&
+      (run.reviewMemoryAfter?.generation ?? 1) > 1;
     const shouldWrite =
       !current ||
+      (replacingInvalidChain && run.memory.updatedAt >= current.updatedAt) ||
       run.memory.readThrough > current.readThrough ||
       (run.memory.readThrough === current.readThrough && run.memory.updatedAt >= current.updatedAt);
     if (shouldWrite) await writeJson(memoryFile, run.memory);
@@ -255,6 +269,8 @@ export class ReaderService {
       const requestId = this.assertSafeRequestId(run.requestId);
       await writeJson(this.safePath("receipts", `${requestId}.json`), {
         requestId,
+        requestKey: run.requestKey,
+        repaired: run.repaired,
         at: run.at,
         result: { memory: run.memory, usage, ...(run.rating ? { rating: run.rating, reviewMemory: run.reviewMemoryAfter } : {}) },
       });
@@ -290,30 +306,54 @@ export class ReaderService {
     return date;
   }
 
-  /**
-   * 短事务锁：同一工作区同一时刻只允许一个写者。
-   * 失败等 3 秒；陈旧锁（>10s）可回收。锁只保护短事务，不覆盖模型调用。
-   */
-  private async withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
-    const lockDir = this.safePath("locks");
+  // 只有请求专用锁覆盖模型调用，工作区锁和共享档案锁仅保护短事务。
+  private withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    return this.withFileLock(this.root, "write", async () => {
+      await this.recoverImportLocked();
+      return fn();
+    });
+  }
+
+  private withReaderLock<T>(fn: () => Promise<T>): Promise<T> {
+    return this.withFileLock(this.globalRoot, "profiles", fn);
+  }
+
+  private withRequestLock<T>(id: string | undefined, fn: () => Promise<T>): Promise<T> {
+    if (id === undefined) return fn();
+    return this.withFileLock(this.root, "request-" + this.assertSafeRequestId(id), fn);
+  }
+
+  private async withFileLock<T>(root: string, name: string, fn: () => Promise<T>): Promise<T> {
+    const lockDir = path.join(root, "locks");
     await mkdir(lockDir, { recursive: true });
-    const lockFile = this.safePath("locks", "write.lock");
+    const lockFile = path.join(lockDir, name + ".lock");
     const token = `${process.pid}-${randomUUID()}`;
     const started = Date.now();
+    let handle;
     for (;;) {
       try {
-        const handle = await open(lockFile, "wx");
-        await handle.writeFile(token);
-        await handle.close();
+        handle = await open(lockFile, "wx");
         break;
-      } catch {
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        // Windows 上另一个进程正在关闭或删除锁文件时，独占创建可能短暂报 EPERM。
+        const transient = process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+        if (code !== "EEXIST" && !transient) throw error;
         if (Date.now() - started > 3000) {
-          // 不自动删除他人锁（可能误删新持有者）；留给人确认后清理
-          throw new Error("写入被占用：locks/write.lock 超过 3 秒未释放。若确认没有其他写者，可手动删除该文件后重试");
+          if (transient) throw error;
+          throw new Error(`操作仍在进行或上次中断，锁文件 ${lockFile} 未释放。请等待完成，确认没有写者后再处理遗留锁。`);
         }
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }
+    try {
+      await handle.writeFile(token);
+    } catch (error) {
+      await handle.close();
+      await unlink(lockFile).catch(() => undefined);
+      throw error;
+    }
+    await handle.close();
     try {
       return await fn();
     } finally {
@@ -327,6 +367,17 @@ export class ReaderService {
   private assertSafeRequestId(id: string): string {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) throw new Error(`非法 requestId：${id}`);
     return id;
+  }
+
+  private async receipt<T>(requestId: string | undefined, key: string): Promise<T | null> {
+    if (!requestId) return null;
+    const file = this.safePath("receipts", requestId + ".json");
+    const receipt = await readJsonStrict<{requestId: string; requestKey?: string; repaired?: boolean; result: T}>(file);
+    if (!receipt) return null;
+    if (receipt.requestId !== requestId || receipt.requestKey !== key || !receipt.result) {
+      throw new Error("requestId 与已有回执不匹配或回执版本过旧，请确认原操作后更换 requestId");
+    }
+    return { ...receipt.result, ...(receipt.repaired !== undefined ? { repaired: receipt.repaired } : {}) };
   }
 
   /** 单调提交序号（同毫秒内也严格递增） */
@@ -441,16 +492,15 @@ export class ReaderService {
     const persona = input.persona?.trim();
     if (!persona) throw new Error("读者人设不能为空");
 
-    const base = slugify(name);
-    let id = base;
-    let n = 1;
-    const used = new Set((await this.listReaders(true)).map((r) => r.id));
-    while (used.has(id)) id = `${base}-${++n}`;
-    assertSafeId(id, "readerId");
-
-    return this.withWriteLock(async () => {
-      const live = (await this.listReaders(true)).filter((r) => r.status !== "deleted");
-      assertCanCreateReader(live.length, this.limits);
+    return this.withReaderLock(async () => {
+      const base = slugify(name);
+      const all = await this.listReaders(true);
+      assertCanCreateReader(all.filter((r) => r.status !== "deleted").length, this.limits);
+      const used = new Set(all.map((r) => r.id));
+      let id = base;
+      let n = 1;
+      while (used.has(id) || existsSync(this.readerDir(id))) id = `${base}-${++n}`;
+      assertSafeId(id, "readerId");
       const now = this.clock().toISOString();
       const taste = createInitialTaste({
         readerId: id,
@@ -526,7 +576,7 @@ export class ReaderService {
     if (status !== "active" && status !== "paused" && status !== "deleted") {
       throw new Error(`非法读者状态：${String(status)}`);
     }
-    return this.withWriteLock(async () => {
+    return this.withReaderLock(async () => {
       const reader = await this.requireReader(readerId);
       const next: ReaderAgent = { ...reader, status, revision: reader.revision + 1 };
       await writeJson(this.readerFile(readerId), next);
@@ -557,7 +607,7 @@ export class ReaderService {
 
   /** 口味更新：新版本 + reader 指向新版本；内容不变时不动 */
   async updateTasteProfile(readerId: string, patch: TastePatch, evidenceRatingIds: string[] = []): Promise<TasteProfile> {
-    return this.withWriteLock(async () => {
+    return this.withReaderLock(async () => {
       const reader = await this.requireReader(readerId);
       const current = await this.getTaste(readerId, reader.tasteVersion);
       if (!current) throw new Error(`读者 ${readerId} 的当前口味版本丢失：${reader.tasteVersion}`);
@@ -584,8 +634,13 @@ export class ReaderService {
     assertSafeId(input.bookId, "bookId");
     return this.withWriteLock(async () => {
       const existing = await readJsonStrict<BookRecord>(this.bookFile(input.bookId));
+      if (existing && (existing.accessLevel !== (input.accessLevel ?? "imported") ||
+          existing.sourceId !== input.sourceId || existing.sourceSite !== input.sourceSite)) {
+        throw new Error("书籍来源冲突，请使用新的 bookId");
+      }
       const now = this.clock().toISOString();
       const book: BookRecord = {
+        contexts: existing?.contexts,
         schemaVersion: 2,
         bookId: input.bookId,
         title: input.title,
@@ -665,7 +720,7 @@ export class ReaderService {
   }>> {
     const knownReader = readerId ? await this.getReader(readerId) : null;
     const [ratings, books] = await Promise.all([
-      readerId ? (knownReader ? this.listRatings({ readerId }) : Promise.resolve([])) : this.listRatings(),
+      readerId ? (knownReader ? this.currentRatings({ readerId }) : Promise.resolve([])) : this.currentRatings(),
       this.listBooks(),
     ]);
     const titles = new Map(books.map((book) => [book.bookId, book.title]));
@@ -735,48 +790,98 @@ export class ReaderService {
    * 导入章节：同样标题与正文重复导入是无变化操作（不涨 revision）。
    * 正文只统一 CRLF/CR → LF；不 trim、不改标点。
    */
-  async importChapter(input: ImportChapterInput): Promise<ImportChapterResult> {
+  async importChapter(input: ImportChapterInput, bookTitle?: string): Promise<ImportChapterResult> {
+    this.validateChapter(input);
+    if (!input.content.trim() || !input.title.trim() || (bookTitle !== undefined && !bookTitle.trim())) {
+      throw new Error("书名、章节标题和正文不能为空");
+    }
+    const normalized = input.content.replace(/\r\n?/g, "\n");
+    return this.withWriteLock(async () => {
+      const current = await this.getBook(input.bookId);
+      if (!current && !bookTitle) throw new Error(`书不存在：${input.bookId}`);
+      if (current?.accessLevel === "public") throw new Error("不能用作者稿覆盖公开书目，请换一个 bookId");
+      const book: BookRecord = current ?? {
+        schemaVersion: 2, bookId: input.bookId, title: bookTitle!, tags: [],
+        accessLevel: "imported", addedAt: this.clock().toISOString(),
+      };
+      const { chapter, changed } = await this.storeChapterLocked(book, {
+        ...this.chapterFields(input), title: input.title, contentHash: sha256Hex(normalized),
+        wordCount: [...normalized.replace(/\s+/g, "")].length,
+      }, normalized);
+      return { changed, revision: chapter.revision, contentHash: chapter.contentHash, wordCount: chapter.wordCount };
+    });
+  }
+
+  private validateChapter(input: Pick<ImportChapterInput, "bookId" | "chapterId" | "sequenceNumber">): void {
     assertSafeId(input.bookId, "bookId");
     assertSafeId(input.chapterId, "chapterId");
-    if (!Number.isInteger(input.sequenceNumber) || input.sequenceNumber < 1) {
+    if (!Number.isSafeInteger(input.sequenceNumber) || input.sequenceNumber < 1) {
       throw new Error(`章节序号必须是 >=1 的整数，收到 ${input.sequenceNumber}`);
     }
-    const book = await this.getBook(input.bookId);
-    if (!book) throw new Error(`书不存在：${input.bookId}`);
-    return this.withWriteLock(async () => {
-      const normalized = input.content.replace(/\r\n?/g, "\n");
-      const contentHash = sha256Hex(normalized);
-      const wordCount = [...normalized.replace(/\s+/g, "")].length;
-      const existing = await readJsonStrict<ChapterRecord>(this.chapterMetaFile(input.bookId, input.chapterId));
-      if (existing && existing.contentHash === contentHash && existing.title === input.title) {
-        // 内容没变：只补做「上次中断、已落标记」的失效，不无故换代
-        await this.consumeInvalidations(input.bookId);
-        return { changed: false, revision: existing.revision, contentHash, wordCount: existing.wordCount };
+  }
+
+  private chapterFields(input: Pick<ImportChapterInput, "chapterId" | "sequenceNumber">) {
+    return { schemaVersion: 2 as const, chapterId: input.chapterId, sequenceNumber: input.sequenceNumber,
+      importedAt: this.clock().toISOString() };
+  }
+
+  private async storeChapterLocked(book: BookRecord, fields: Omit<ChapterRecord, "revision">, content?: string) {
+    await this.ensureJournalClean();
+    const { bookId } = book;
+    const { chapterId, sequenceNumber, contentHash } = fields;
+    const current = await this.getChapter(bookId, chapterId);
+    if (current && current.sequenceNumber !== sequenceNumber) throw new Error("不支持直接修改已导入章节的序号");
+    if (current && current.contentOrigin !== fields.contentOrigin && (current.contentOrigin === "public-page" ||
+        fields.contentOrigin === "public-page")) throw new Error("章节来源冲突，请使用新的章节 ID");
+    const dir = this.safePath("books", bookId, "chapters");
+    for (const file of await listJsonFiles(dir)) {
+      const other = await readJsonStrict<ChapterRecord>(file);
+      if (other && other.chapterId !== chapterId && other.sequenceNumber === sequenceNumber) {
+        throw new Error(`第 ${sequenceNumber} 章已被 ${other.chapterId} 使用`);
       }
-      const revision = (existing?.revision ?? 0) + 1;
-      await writeJson(this.chapterContentFile(input.bookId, input.chapterId, revision), {
-        chapterId: input.chapterId,
-        revision,
-        content: normalized,
-        contentHash,
-      });
-      // 改稿：先落「失效标记」，再写元数据，最后消费标记；
-      // 任一步中断，重试时都会按标记补完（正常重复导入不会误换代）
-      if (existing) await this.markInvalidation(input.bookId, input.sequenceNumber, input.chapterId);
-      const record: ChapterRecord = {
-        schemaVersion: 2,
-        chapterId: input.chapterId,
-        sequenceNumber: input.sequenceNumber,
-        title: input.title,
-        revision,
-        contentHash,
-        wordCount,
-        importedAt: this.clock().toISOString(),
-      };
-      await writeJson(this.chapterMetaFile(input.bookId, input.chapterId), record);
-      await this.consumeInvalidations(input.bookId);
-      return { changed: true, revision, contentHash, wordCount };
+    }
+    if (current && current.contentHash === contentHash && current.title === fields.title) {
+      await this.consumeInvalidations(bookId);
+      return { changed: false, chapter: current };
+    }
+    const revision = (current?.revision ?? 0) + 1;
+    const chapter = { ...fields, revision };
+    if (current) {
+      book.contexts = [...(book.contexts ?? []).filter((range) => range.from < sequenceNumber),
+        { from: sequenceNumber, id: randomUUID() }];
+    }
+    // 版本文件写好后才发布提交意图。意图存在时，重启或下一次写入先完成该次导入。
+    await writeJson(this.chapterContentFile(bookId, chapterId, revision), {
+      chapterId, revision, contentHash,
+      ...(content === undefined ? { excerptOnly: true, excerpt: fields.excerpt } : { content }),
     });
+    const pending: PendingImport = { book, chapter, invalidate: !!current };
+    await writeJson(this.safePath("journal", "import.json"), pending);
+    await this.recoverImportLocked();
+    return { changed: true, chapter };
+  }
+
+  private async recoverImportLocked(): Promise<void> {
+    const file = this.safePath("journal", "import.json");
+    const pending = await readJsonStrict<PendingImport>(file);
+    if (!pending) return;
+    const { book, chapter, invalidate } = pending;
+    const { bookId } = book;
+    const { sequenceNumber, chapterId, revision } = chapter;
+    this.validateChapter({ bookId, chapterId, sequenceNumber });
+    if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("导入日志的章节版本非法");
+    const stored = await readJsonStrict<{ contentHash: string; content?: string; excerpt?: string }>(
+      this.chapterContentFile(bookId, chapterId, revision));
+    if (!stored || stored.contentHash !== chapter.contentHash ||
+        (chapter.contentOrigin === "public-page" ? stored.excerpt !== chapter.excerpt :
+          typeof stored.content !== "string" || sha256Hex(stored.content) !== chapter.contentHash)) {
+      throw new Error("待恢复章节缺失或指纹不一致，请保留导入日志并检查版本文件");
+    }
+    if (invalidate) await this.markInvalidation(bookId, sequenceNumber, chapterId);
+    await writeJson(this.chapterMetaFile(bookId, chapterId), chapter);
+    await writeJson(this.bookFile(bookId), book);
+    await this.consumeInvalidations(bookId);
+    await unlink(file);
   }
 
   /** 改稿失效标记：`books/<id>/invalidation/<seq>.json`，重试时消费 */
@@ -802,14 +907,24 @@ export class ReaderService {
       const marker = await readJsonStrict<{ sequenceNumber?: number }>(file);
       const sequenceNumber = marker?.sequenceNumber;
       if (!Number.isInteger(sequenceNumber) || (sequenceNumber as number) < 1) {
-        await unlink(file).catch(() => undefined);
-        continue;
+        throw new Error("改稿失效标记已损坏，请检查 " + file);
       }
-      for (const reader of await this.listReaders()) {
+      // 以本地记忆目录为准，避免共享档案暂时不可读时漏掉工作区内的评审。
+      const dirs = await readdir(this.safePath("readers"), { withFileTypes: true });
+      for (const dir of dirs) {
+        if (!dir.isDirectory()) continue;
+        const reader = { id: dir.name };
         const memory = await this.getReviewMemory(reader.id, bookId);
         if (!memory || memory.validThrough < (sequenceNumber as number)) continue;
+        const reading = await this.getReadingMemory(reader.id, bookId);
+        if (reading && reading.readThrough >= (sequenceNumber as number)) {
+          await writeJson(this.readingMemoryFile(reader.id, bookId), {
+            ...emptyReadingMemory(reader.id, bookId, this.clock().toISOString()), readThrough: (sequenceNumber as number) - 1,
+          });
+        }
         await writeJson(this.reviewMemoryFile(reader.id, bookId), {
           ...memory,
+          entries: memory.entries.filter((e) => e.chapterNumber < (sequenceNumber as number)),
           validThrough: Math.max(0, (sequenceNumber as number) - 1),
           invalidFrom:
             memory.invalidFrom === null ? (sequenceNumber as number) : Math.min(memory.invalidFrom, sequenceNumber as number),
@@ -817,7 +932,7 @@ export class ReaderService {
           updatedAt: this.clock().toISOString(),
         });
       }
-      await unlink(file).catch(() => undefined);
+      await unlink(file);
     }
   }
 
@@ -828,7 +943,6 @@ export class ReaderService {
   async getChapterContent(bookId: string, chapterId: string, revision?: number): Promise<string | null> {
     const meta = await this.getChapter(bookId, chapterId);
     if (!meta) return null;
-    if (meta.contentOrigin === "public-page") return null; // 外部正文不落盘，只留短摘录
     const rev = revision ?? meta.revision;
     const data = await readJsonStrict<{ content: string }>(this.chapterContentFile(bookId, chapterId, rev));
     return data?.content ?? null;
@@ -853,6 +967,7 @@ export class ReaderService {
    */
   async importFromUrl(input: {
     url: string;
+    bookTitle?: string;
     bookId: string;
     chapterId: string;
     sequenceNumber: number;
@@ -864,9 +979,7 @@ export class ReaderService {
     if (this.allowedPageHosts.length === 0) {
       throw new Error("没有配置允许的公开站点（allowedPageHosts），不能从网页导入");
     }
-    if (!Number.isInteger(input.sequenceNumber) || input.sequenceNumber < 1) {
-      throw new Error(`章节序号必须是 >=1 的整数，收到 ${input.sequenceNumber}`);
-    }
+    this.validateChapter(input);
     const page = await readPublicPage(input.url, {
       allowedHosts: this.allowedPageHosts,
       allowPrivateHosts: this.allowPrivateHosts,
@@ -879,43 +992,18 @@ export class ReaderService {
     const wordCount = [...page.text.replace(/\s+/g, "")].length;
     const contentHash = sha256Hex(page.text);
     const title = input.title ?? page.title ?? input.chapterId;
-    const book = await this.importBook({
-      bookId: input.bookId,
-      title: page.title || input.bookId,
-      sourceId: page.url,
-      sourceSite: page.host,
-      accessLevel: "public",
-    });
     return this.withWriteLock(async () => {
-      const existing = await readJsonStrict<ChapterRecord>(this.chapterMetaFile(input.bookId, input.chapterId));
-      if (existing && existing.contentHash === contentHash && existing.title === title) {
-        return {
-          book,
-          chapter: existing,
-          page: { title: page.title, host: page.host, bytes: page.bytes, excerptChars: [...(existing.excerpt ?? "")].length },
-        };
+      const current = await this.getBook(input.bookId);
+      if (current && (current.accessLevel !== "public" || current.sourceSite !== page.host)) {
+        throw new Error("公开页与已有书籍来源冲突，请使用新的 bookId");
       }
-      const revision = (existing?.revision ?? 0) + 1;
-      await writeJson(this.chapterContentFile(input.bookId, input.chapterId, revision), {
-        chapterId: input.chapterId,
-        revision,
-        excerptOnly: true,
-        excerpt,
-        contentHash,
-      });
-      const chapter: ChapterRecord = {
-        schemaVersion: 2,
-        chapterId: input.chapterId,
-        sequenceNumber: input.sequenceNumber,
-        title,
-        revision,
-        contentHash,
-        wordCount,
-        importedAt: this.clock().toISOString(),
-        contentOrigin: "public-page",
-        excerpt,
+      const book: BookRecord = current ?? {
+        schemaVersion: 2, bookId: input.bookId, title: input.bookTitle?.trim() || page.title || input.bookId,
+        sourceId: page.url, sourceSite: page.host, accessLevel: "public", tags: [], addedAt: this.clock().toISOString(),
       };
-      await writeJson(this.chapterMetaFile(input.bookId, input.chapterId), chapter);
+      const { chapter } = await this.storeChapterLocked(book, {
+        ...this.chapterFields(input), title, contentHash, wordCount, contentOrigin: "public-page", excerpt,
+      });
       return { book, chapter, page: { title: page.title, host: page.host, bytes: page.bytes, excerptChars: [...excerpt].length } };
     });
   }
@@ -1054,7 +1142,23 @@ export class ReaderService {
         throw new Error(`评分目标的章节号 ${rating.target.chapterNumber} 与章节实际序号 ${chapter.sequenceNumber} 不一致`);
       }
       // 防剧透：第 N 章必须有第 N−1 章的有效评审记忆
-      if (chapter.sequenceNumber > 1) {
+      if (chapter.contentOrigin === "public-page") throw new Error("公开页摘录不能作为作者稿评分");
+      rating.contextId = contextId(await this.getBook(rating.target.bookId), chapter.sequenceNumber);
+      if (draft.expectedContext !== undefined && draft.expectedContext !== (rating.contextId ?? null)) {
+        throw new Error("前文已改稿，请刷新后评分");
+      }
+      if (rating.segmentComments.length) {
+        const text = await this.getChapterContent(rating.target.bookId, rating.target.chapterId, chapter.revision);
+        if (!text || sha256Hex(text) !== chapter.contentHash) throw new Error("评分正文缺失或已变化");
+        for (const segment of rating.segmentComments) {
+          const anchor = locateAnchor(text, segment.locator);
+          if (segment.excerpt !== segment.locator.quote || !["exact", "normalized"].includes(anchor.match)) {
+            throw new Error("段评引用无法在指定段落唯一定位，请检查原文和段落号");
+          }
+        }
+      }
+      // 手工反馈独立保存，不生成 AI 评审记忆，也不需要借用它。
+      if (chapter.sequenceNumber > 1 && !(draft.model === "manual" && draft.promptVersion === "manual")) {
         const memory = await this.getReviewMemory(reader.id, rating.target.bookId);
         if (!memory) throw new Error(`还没有评审链记忆，不能直接评第 ${chapter.sequenceNumber} 章`);
         if (memory.validThrough !== chapter.sequenceNumber - 1) {
@@ -1084,6 +1188,28 @@ export class ReaderService {
     return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   }
 
+  /** 保留 listRatings 的历史查询语义。当前视图按当前版本和前文版本筛选。 */
+  async currentRatings(query: { readerId?: string; bookId?: string; chapterId?: string } = {}): Promise<ChapterRating[]> {
+    const all = await this.listRatings(query);
+    const books = new Map<string, BookRecord | null>();
+    const chapters = new Map<string, ChapterRecord | null>();
+    const current: ChapterRating[] = [];
+    for (const rating of all) {
+      const target = rating.target;
+      const key = target.bookId + ":" + target.chapterId;
+      if (!chapters.has(key)) chapters.set(key, await this.getChapter(target.bookId, target.chapterId));
+      const chapter = chapters.get(key);
+      if (!chapter || target.contentHash !== chapter.contentHash) continue;
+      if (target.kind === "manuscript") {
+        if (target.revision !== chapter.revision || target.chapterNumber !== chapter.sequenceNumber) continue;
+        if (!books.has(target.bookId)) books.set(target.bookId, await this.getBook(target.bookId));
+        if (rating.contextId !== contextId(books.get(target.bookId) ?? null, chapter.sequenceNumber)) continue;
+      }
+      current.push(rating);
+    }
+    return current;
+  }
+
   /** 同一章的多读者分歧（只读聚合，不返回任何读者记忆） */
   async compareChapter(input: { bookId: string; chapterId: string; revision: number; readerIds?: string[] }): Promise<ComparisonResult> {
     const chapter = await this.getChapter(input.bookId, input.chapterId);
@@ -1092,7 +1218,7 @@ export class ReaderService {
     const wanted = input.readerIds ? readers.filter((r) => input.readerIds!.includes(r.id)) : readers;
     const items: RatingComparisonInput["items"] = [];
     for (const reader of wanted) {
-      const ratings = await this.listRatings({ readerId: reader.id, bookId: input.bookId, chapterId: input.chapterId });
+      const ratings = await this.currentRatings({ readerId: reader.id, bookId: input.bookId, chapterId: input.chapterId });
       // 只比较同一份正文（contentHash）且同一稿件版本的评分；不退回其他版本
       const rating = ratings.find(
         (r) =>
@@ -1137,7 +1263,14 @@ export class ReaderService {
   }
 
   async getReviewMemory(readerId: string, bookId: string): Promise<ReviewMemory | null> {
-    return readJsonStrict<ReviewMemory>(this.reviewMemoryFile(readerId, bookId));
+    const memory = await readJsonStrict<ReviewMemory>(this.reviewMemoryFile(readerId, bookId));
+    if (!memory) return null;
+    // 旧版重评可能把未来章和重复条目写回，受污染的摘要不能再作为前文。
+    const entries = memory.entries.filter((e) => e.chapterNumber <= memory.validThrough);
+    if (memory.entries.some((e, i) => i > 0 && memory.entries[i - 1]!.chapterNumber >= e.chapterNumber)) {
+      return { ...memory, generation: memory.generation + 1, validThrough: 0, invalidFrom: 1, entries: [] };
+    }
+    return { ...memory, entries };
   }
 
   async saveReviewMemory(memory: ReviewMemory): Promise<void> {
@@ -1162,19 +1295,15 @@ export class ReaderService {
   }): Promise<{ memory: ReadingMemory; usage: QuotaSnapshot }> {
     const reader = await this.requireReader(input.readerId);
     if (reader.status !== "active") throw new Error(`读者 ${reader.id} 当前不是 active，不能阅读`);
-    const chapter = await this.getChapter(input.bookId, input.chapterId);
-    if (!chapter) throw new Error(`章节不存在：${input.bookId}/${input.chapterId}`);
-
-    return this.withWriteLock(async () => {
+    return this.withRequestLock(input.requestId, () => this.withWriteLock(async () => {
       await this.ensureJournalClean();
-      // 幂等：同一 requestId 直接返回上次结果
-      if (input.requestId) {
-        const requestId = this.assertSafeRequestId(input.requestId);
-        const receipt = await readJsonStrict<{ result: { memory: ReadingMemory; usage: QuotaSnapshot } }>(
-          this.safePath("receipts", `${requestId}.json`),
-        );
-        if (receipt) return receipt.result;
-      }
+      const chapter = await this.getChapter(input.bookId, input.chapterId);
+      if (!chapter) throw new Error(`章节不存在：${input.bookId}/${input.chapterId}`);
+      const requestKey = sha256Hex(JSON.stringify(["read", reader.id, input.bookId, input.chapterId,
+        chapter.revision, chapter.contentHash, contextId(await this.getBook(input.bookId), chapter.sequenceNumber),
+        input.stars, input.tokens === undefined ? "estimate" : input.tokens, input.memoryPatch]));
+      const cached = await this.receipt<{ memory: ReadingMemory; usage: QuotaSnapshot }>(input.requestId, requestKey);
+      if (cached) return cached;
 
       const previous = (await this.getReadingMemory(reader.id, input.bookId)) ?? emptyReadingMemory(reader.id, input.bookId);
       assertNextReadingChapter(previous.readThrough, chapter.sequenceNumber);
@@ -1222,10 +1351,11 @@ export class ReaderService {
         memory,
         usage: { date: this.localDate(), delta: { chapters: 1, words: chapter.wordCount, tokens: ledgerTokens, unknown } },
         requestId: input.requestId,
+        requestKey,
       };
       await writeJournalRun(this.root, run);
       return this.applyJournalRun(run);
-    });
+    }));
   }
 
   /**
@@ -1236,61 +1366,68 @@ export class ReaderService {
     readerId: string;
     bookId: string;
     chapterId: string;
+    expectedRevision?: number;
+    expectedContext?: string | null;
     port?: ReviewModelPort;
     requestId?: string;
     signal?: AbortSignal;
-  }): Promise<{
-    rating: ChapterRating;
-    memory: ReadingMemory;
-    reviewMemory: ReviewMemory;
-    usage: QuotaSnapshot;
-    repaired: boolean;
-  }> {
+  }): Promise<ReviewResult> {
+    return this.withRequestLock(input.requestId, () => this.runReview(input));
+  }
+
+  private async runReview(input: Parameters<ReaderService["reviewChapter"]>[0]): Promise<ReviewResult> {
     const port = input.port ?? this.reviewPort;
     if (!port) throw new Error("没有配置评审模型端口（reviewPort），只能使用模拟读者");
     const reader = await this.requireReader(input.readerId);
     if (reader.status !== "active") throw new Error(`读者 ${reader.id} 当前不是 active，不能评审`);
-    const chapter = await this.getChapter(input.bookId, input.chapterId);
-    if (!chapter) throw new Error(`章节不存在：${input.bookId}/${input.chapterId}`);
-    if (chapter.contentOrigin === "public-page") {
-      throw new Error("公开页只保存了短摘录，不能做完整评审；请用导入的稿件");
-    }
-    const taste = await this.getTaste(reader.id);
-    if (!taste) throw new Error(`读者 ${reader.id} 没有口味档案`);
-    const content = await this.getChapterContent(input.bookId, input.chapterId, chapter.revision);
-    if (!content) throw new Error(`章节正文缺失：${input.bookId}/${input.chapterId} r${chapter.revision}`);
-
-    const reviewMemory = await this.getReviewMemory(reader.id, input.bookId);
-    assertReviewOrder(reviewMemory, chapter.sequenceNumber, reviewMemory?.generation ?? 1);
-
-    if (input.requestId) {
-      const requestId = this.assertSafeRequestId(input.requestId);
-      const receipt = await readJsonStrict<{
-        result: { rating?: ChapterRating; memory?: ReadingMemory; usage?: QuotaSnapshot; reviewMemory?: ReviewMemory };
-      }>(this.safePath("receipts", `${requestId}.json`));
-      if (receipt?.result?.rating && receipt.result.memory && receipt.result.usage && receipt.result.reviewMemory) {
-        return {
-          rating: receipt.result.rating,
-          memory: receipt.result.memory,
-          reviewMemory: receipt.result.reviewMemory,
-          usage: receipt.result.usage,
-          repaired: false,
-        };
+    const snapshot = await this.withWriteLock(async () => {
+      await this.ensureJournalClean();
+      await this.consumeInvalidations(input.bookId);
+      const chapter = await this.getChapter(input.bookId, input.chapterId);
+      if (!chapter) throw new Error(`章节不存在：${input.bookId}/${input.chapterId}`);
+      if (chapter.contentOrigin === "public-page") throw new Error("公开页只保存了短摘录，不能做完整评审");
+      const reviewMemory = await this.getReviewMemory(reader.id, input.bookId);
+      const context = contextId(await this.getBook(input.bookId), chapter.sequenceNumber);
+      if ((input.expectedRevision !== undefined && input.expectedRevision !== chapter.revision) ||
+          (input.expectedContext !== undefined && input.expectedContext !== (context ?? null))) {
+        throw new Error("稿件已变化，请刷新后评审");
       }
-    }
-
+      const requestKey = sha256Hex(JSON.stringify(["review", reader.id, input.bookId, input.chapterId,
+        chapter.revision, chapter.contentHash, chapter.sequenceNumber, context, reviewMemory?.generation ?? 1]));
+      const cached = await this.receipt<ReviewResult>(input.requestId, requestKey);
+      if (cached) return { cached };
+      assertReviewOrder(reviewMemory, chapter.sequenceNumber, reviewMemory?.generation ?? 1);
+      const taste = await this.getTaste(reader.id, reader.tasteVersion);
+      if (!taste) throw new Error(`读者 ${reader.id} 没有口味档案`);
+      const content = await this.getChapterContent(input.bookId, input.chapterId, chapter.revision);
+      if (!content || sha256Hex(content) !== chapter.contentHash) throw new Error("章节正文缺失或指纹不一致");
+      return { chapter, reviewMemory, context, requestKey, taste, content };
+    });
+    if (snapshot.cached) return snapshot.cached;
+    const { chapter, reviewMemory, context, requestKey, taste, content } = snapshot;
     const estimateTokens = Math.ceil(chapter.wordCount * 2);
-    const quota = await this.quota();
-    const precheckDelta = { chapters: 1, words: chapter.wordCount, tokens: estimateTokens };
-    const globalCheck = checkQuota(quota.limits.global, quota.global, precheckDelta);
-    const readerCheck = checkQuota(quota.limits.reader, quota.readers[reader.id] ?? emptyUsage(), precheckDelta);
-    const exceeded = globalCheck.ok ? readerCheck : globalCheck;
-    if (!exceeded.ok) {
-      throw new ReaderLimitError("LIMIT_EXCEEDED", exceeded.message ?? "今日配额已用完", { exceeded: exceeded.exceeded });
-    }
-
+    let inputs = 0;
+    let outputs = 0;
+    let unknown = false;
+    // 每次调用独立结算，后续解析失败、修复重试或改稿取消都不能抹掉已经发生的用量。
+    const metered: ReviewModelPort = {
+      id: port.id, model: port.model,
+      generate: async (request, options) => {
+        this.checkReviewQuota(await this.quota(), reader.id, chapter.wordCount, estimateTokens);
+        const response = await port.generate(request, options);
+        const { inputTokens, outputTokens } = response.usage;
+        const known = inputTokens !== null && outputTokens !== null;
+        inputs += inputTokens ?? 0;
+        outputs += outputTokens ?? 0;
+        unknown ||= !known;
+        const used = (inputTokens ?? 0) + (outputTokens ?? 0);
+        await this.withWriteLock(() => this.addUsageLocked(reader.id,
+          { tokens: known ? used : Math.max(estimateTokens, used) }, undefined, this.localDate(), !known));
+        return response;
+      },
+    };
     const generated = await generateReview(
-      port,
+      metered,
       {
         reader,
         taste,
@@ -1304,9 +1441,6 @@ export class ReaderService {
       { signal: input.signal },
     );
 
-    const providerUsage = generated.response.usage;
-    const tokensKnown = providerUsage.inputTokens !== null && providerUsage.outputTokens !== null;
-    const totalTokens = tokensKnown ? (providerUsage.inputTokens as number) + (providerUsage.outputTokens as number) : estimateTokens;
     const now = this.clock().toISOString();
     const target = ratingTargetFor({
       bookId: input.bookId,
@@ -1315,8 +1449,9 @@ export class ReaderService {
       sequenceNumber: chapter.sequenceNumber,
       revision: chapter.revision,
     });
-    const draftRating = buildRating(
-      draftToRating(
+    const draftRating = buildRating({
+      now,
+      ...draftToRating(
         generated.draft,
         {
           readerId: reader.id,
@@ -1325,13 +1460,11 @@ export class ReaderService {
           providerId: port.id,
           model: generated.response.model || port.model,
         },
-        providerUsage,
+        unknown ? { inputTokens: null, outputTokens: null, source: "unknown" }
+          : { inputTokens: inputs, outputTokens: outputs, source: "provider" },
       ),
-    );
-    const memory = mergeReviewMemory(await this.getReadingMemory(reader.id, input.bookId) ?? emptyReadingMemory(reader.id, input.bookId), generated.draft, {
-      bookId: input.bookId,
-      sequenceNumber: chapter.sequenceNumber,
-    }, now);
+    });
+    draftRating.contextId = context;
     const nextReviewMemory = advanceReviewMemory(
       reviewMemory,
       generated.draft,
@@ -1341,31 +1474,23 @@ export class ReaderService {
 
     return this.withWriteLock(async () => {
       await this.ensureJournalClean();
-      if (input.requestId) {
-        const requestId = this.assertSafeRequestId(input.requestId);
-        const receipt = await readJsonStrict<{
-          result: { rating?: ChapterRating; memory?: ReadingMemory; usage?: QuotaSnapshot; reviewMemory?: ReviewMemory };
-        }>(this.safePath("receipts", `${requestId}.json`));
-        if (receipt?.result?.rating && receipt.result.memory && receipt.result.usage && receipt.result.reviewMemory) {
-          return {
-            rating: receipt.result.rating,
-            memory: receipt.result.memory,
-            reviewMemory: receipt.result.reviewMemory,
-            usage: receipt.result.usage,
-            repaired: false,
-          };
-        }
-      }
-      // 锁内再核一次顺序与配额（模型调用期间可能有别的读者推进）
+      const latest = await this.getChapter(input.bookId, input.chapterId);
+      const profile = await this.requireReader(reader.id);
       const latestReview = await this.getReviewMemory(reader.id, input.bookId);
-      assertReviewOrder(latestReview, chapter.sequenceNumber, latestReview?.generation ?? 1);
-      const latestQuota = await this.quota();
-      const latestGlobal = checkQuota(latestQuota.limits.global, latestQuota.global, { chapters: 1, words: chapter.wordCount, tokens: totalTokens });
-      const latestReader = checkQuota(latestQuota.limits.reader, latestQuota.readers[reader.id] ?? emptyUsage(), { chapters: 1, words: chapter.wordCount, tokens: totalTokens });
-      const latestExceeded = latestGlobal.ok ? latestReader : latestGlobal;
-      if (!latestExceeded.ok) {
-        throw new ReaderLimitError("LIMIT_EXCEEDED", latestExceeded.message ?? "今日配额已用完", { exceeded: latestExceeded.exceeded });
+      if (!latest || latest.revision !== chapter.revision || latest.contentHash !== chapter.contentHash ||
+          latest.sequenceNumber !== chapter.sequenceNumber ||
+          contextId(await this.getBook(input.bookId), chapter.sequenceNumber) !== context ||
+          profile.revision !== reader.revision || profile.status !== "active" ||
+          (latestReview?.generation ?? 1) !== (reviewMemory?.generation ?? 1) ||
+          (latestReview?.validThrough ?? 0) !== (reviewMemory?.validThrough ?? 0)) {
+        throw new Error("评审期间稿件、读者或评审进度已变化，未提交旧结果，请刷新后重评");
       }
+      assertReviewOrder(latestReview, chapter.sequenceNumber, reviewMemory?.generation ?? 1);
+      this.checkReviewQuota(await this.quota(), reader.id, chapter.wordCount, 0);
+      const previous = chapter.sequenceNumber === 1 && reviewMemory?.invalidFrom === 1
+        ? null : await this.getReadingMemory(reader.id, input.bookId);
+      const memory = mergeReviewMemory(previous ?? emptyReadingMemory(reader.id, input.bookId),
+        generated.draft, { bookId: input.bookId, sequenceNumber: chapter.sequenceNumber }, now);
 
       const run: JournalRun = {
         schemaVersion: 2,
@@ -1380,9 +1505,11 @@ export class ReaderService {
         reviewMemoryAfter: nextReviewMemory,
         usage: {
           date: this.localDate(new Date(now)),
-          delta: { chapters: 1, words: chapter.wordCount, tokens: totalTokens, unknown: !tokensKnown },
+          delta: { chapters: 1, words: chapter.wordCount, tokens: 0, unknown: false },
         },
         requestId: input.requestId,
+        requestKey,
+        repaired: generated.repaired,
       };
       await writeJournalRun(this.root, run);
       const applied = await this.applyJournalRun(run);
@@ -1396,10 +1523,17 @@ export class ReaderService {
     });
   }
 
+  private checkReviewQuota(quota: QuotaSnapshot, readerId: string, words: number, tokens: number) {
+    const delta = { chapters: 1, words, tokens };
+    const global = checkQuota(quota.limits.global, quota.global, delta);
+    const check = global.ok ? checkQuota(quota.limits.reader, quota.readers[readerId] ?? emptyUsage(), delta) : global;
+    if (!check.ok) throw new ReaderLimitError("LIMIT_EXCEEDED", check.message ?? "今日配额已用完", { exceeded: check.exceeded });
+  }
+
   /** 由当日评分汇总生成日报（不写文件），格式见 reader 的 renderDailyReport */
   async buildDailyReport(date = this.localDate()): Promise<string> {
     this.assertDate(date);
-    const ratings = await this.listRatings();
+    const ratings = await this.currentRatings();
     const byBook = new Map<string, ChapterRating>();
     for (const rating of ratings) {
       if (this.localDateOf(rating.createdAt) !== date) continue;
@@ -1472,6 +1606,7 @@ export class ReaderService {
     delta: { newBooks?: number; chapters?: number; words?: number; tokens?: number | null },
     txId?: string,
     date = this.localDate(),
+    unknown = false,
   ): Promise<QuotaSnapshot> {
     assertSafeId(readerId, "readerId");
     for (const [key, value] of Object.entries(delta)) {
@@ -1496,6 +1631,10 @@ export class ReaderService {
     }
     const global = addUsage(stored?.global ?? emptyUsage(), delta);
     const reader = addUsage(stored?.readers?.[readerId] ?? emptyUsage(), delta);
+    if (unknown) {
+      global.unknownTokens++;
+      reader.unknownTokens++;
+    }
     const readers = { ...(stored?.readers ?? {}), [readerId]: reader };
     const nextTx = txId ? [...appliedTx, txId].slice(-2000) : appliedTx;
     await writeJson(this.quotaFile(date), { date, global, readers, appliedTx: nextTx });

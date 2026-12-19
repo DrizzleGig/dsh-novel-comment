@@ -90,10 +90,17 @@ const SYSTEM = `你是一位真实的网文读者，只评价你刚读完的这�
 5. 弃书（status=drop）必须给 dropReasonCode：slow_pacing / character_break / logic_error / prose / formulaic / genre_mismatch / other。
 6. memory 是你读完这一章后的记忆，不是作者设定：characters 只记你见过/推断出的人物，expectations 最多 8 条，unreadQuestions 最多 8 条。`;
 
+function priorEntries(memory: ReviewMemory | null, chapterNumber: number): ReviewMemory["entries"] {
+  if (!memory) return [];
+  const end = Math.min(chapterNumber - 1, memory.validThrough, (memory.invalidFrom ?? Infinity) - 1);
+  return memory.entries.filter((entry) => entry.chapterNumber >= 1 && entry.chapterNumber <= end);
+}
+
 export function buildReviewPrompt(input: ReviewPromptInput): ReviewModelRequest {
   const { reader, taste, reviewMemory, content, chapterNumber, title } = input;
-  const memoryLines = reviewMemory?.entries?.length
-    ? reviewMemory.entries.map((e) => `第 ${e.chapterNumber} 章后：${e.memory}`).join("\n")
+  const entries = priorEntries(reviewMemory, chapterNumber);
+  const memoryLines = entries.length
+    ? entries.map((e) => `第 ${e.chapterNumber} 章后：${e.memory}`).join("\n")
     : "这是你读到的第一章，你对之前一无所知。";
   const liked = taste.likedTags.map((t) => `${t.tagId}(${t.weight.toFixed(2)})`).join("、") || "（没有特别偏好）";
   const disliked = taste.dislikedTags.map((t) => `${t.tagId}(${t.weight.toFixed(2)})`).join("、") || "（没有明确雷点）";
@@ -346,7 +353,7 @@ export function advanceReviewMemory(previous: ReviewMemory | null, draft: Review
     .filter(Boolean)
     .join("｜")
     .slice(0, 500);
-  const entries = [...(previous?.entries ?? []), { chapterNumber: chapter.chapterNumber, memory: summary }].slice(-50);
+  const entries = [...priorEntries(previous, chapter.chapterNumber), { chapterNumber: chapter.chapterNumber, memory: summary }].slice(-50);
   return {
     schemaVersion: 2,
     id: previous?.id ?? `review-mem-${chapter.readerId}-${chapter.bookId}`,

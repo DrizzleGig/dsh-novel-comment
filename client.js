@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
     const param = (n, s) => ({ name: n, wire: n, source: "json", codec: codec(n, s) });
     const invoke = (m, ps) => ({ id: `dsh-novel-comment#readerPanel/${m}`, namespace: "readerPanel", service: "readerPanel", method: m, invocation: { kind: "direct" }, parameters: [param("sessionId", sid), ...ps], result: codec("ReaderResult", res) });
     const REMOTE = { package: "dsh-novel-comment", descriptors: [
-      invoke("status", []), invoke("createReader", [param("options", obj)]), invoke("importChapter", [param("options", obj)]),
+      invoke("status", []), invoke("chapterView", [param("options", obj)]), invoke("createReader", [param("options", obj)]), invoke("importChapter", [param("options", obj)]),
       invoke("rateChapter", [param("options", obj)]), invoke("reviewChapter", [param("options", obj)]),
       invoke("report", [param("options", obj)]), invoke("discover", [param("options", obj)]),
       invoke("importUrl", [param("options", obj)]), invoke("tags", []), invoke("search", [param("options", obj)]),
@@ -198,16 +198,39 @@ window.__ModuleLoader__.load({
       const readers = Array.isArray(data?.readers) ? data.readers : [];
       const books = Array.isArray(data?.books) ? data.books : [];
       const quota = data?.quota ?? {};
-      const ratings = Array.isArray(data?.recentRatings) ? data.recentRatings : [];
+      const [view, setView] = React.useState(null);
+      const [viewError, setViewError] = React.useState("");
       const currentBook = books.find((b) => b.bookId === bookId) ?? books[0];
       const chapters = currentBook?.chapters ?? [];
-      const effReader = readerId || readers[0]?.id || "";
+      const effReader = readers.some((r) => r.id === readerId) ? readerId : readers[0]?.id || "";
       const effBook = currentBook?.bookId || "";
-      const effChapter = chapterId || chapters[0]?.chapterId || "";
+      const effChapter = chapters.some((c) => c.chapterId === chapterId) ? chapterId : chapters[0]?.chapterId || "";
       const selReader = readers.find((r) => r.id === effReader);
       const selBook = books.find((b) => b.bookId === effBook);
       const selChapter = chapters.find((c) => c.chapterId === effChapter);
 
+      const revision = selChapter?.revision;
+      const contextId = selChapter?.contextId ?? null;
+      const viewKey = JSON.stringify([sessionId, effBook, effChapter, revision, contextId]);
+      const activeView = view?.key === viewKey ? view.result : null;
+      const ratings = activeView?.ratings ?? (data?.recentRatings ?? []).filter((r) => r.bookId === effBook);
+      const resetFeedback = React.useCallback(() => {
+        setStars(0); setComment(""); setSegQuote(""); setSegComment("");
+        setStatus("follow"); setDropReason("slow_pacing");
+      }, []);
+      React.useEffect(() => { resetFeedback(); }, [viewKey, effReader, resetFeedback]);
+      React.useEffect(() => {
+        let cancelled = false;
+        setViewError("");
+        if (!remote || !sessionId || !effBook || !effChapter || !revision || tab !== "book") return;
+        (async () => {
+          try {
+            const result = unwrap(await remote.chapterView(sessionId, { bookId: effBook, chapterId: effChapter, revision }));
+            if (!cancelled) setView({ key: viewKey, result });
+          } catch (e) { if (!cancelled) setViewError(e instanceof Error ? e.message : String(e)); }
+        })();
+        return () => { cancelled = true; };
+      }, [remote, sessionId, effBook, effChapter, revision, viewKey, data, tab]);
       const create = () => run(async () => {
         if (!newName.trim() || !newPersona.trim()) throw new Error("填名字和一句话人设");
         const r = unwrap(await remote.createReader(sessionId, { name: newName.trim(), persona: newPersona.trim(), likedTags: newLiked, dislikedTags: newDisliked }));
@@ -215,25 +238,26 @@ window.__ModuleLoader__.load({
       }, "读者已创建");
       const template = (templateId) => run(async () => { const r = unwrap(await remote.createReader(sessionId, { templateId })); await load(); return r; }, "读者已创建");
       const doImport = () => run(async () => {
-        const r = unwrap(await remote.importChapter(sessionId, { ...imp, sequenceNumber: Number(imp.sequenceNumber) || 1 }));
+        const r = unwrap(await remote.importChapter(sessionId, { ...imp, sequenceNumber: Number(imp.sequenceNumber) }));
         await load(); setImp({ ...imp, content: "", chapterId: "" }); return r;
       }, "章节已导入");
       const doRate = () => run(async () => {
         if (!effReader || !effBook || !effChapter) throw new Error("先选读者、书和章");
         if (!stars) throw new Error("先点星级");
         if (!comment.trim()) throw new Error("写一句章评");
-        const r = unwrap(await remote.rateChapter(sessionId, { readerId: effReader, bookId: effBook, chapterId: effChapter, stars, comment: comment.trim(), status, ...(status === "drop" ? { dropReasonCode: dropReason } : {}), ...(segQuote.trim() && segComment.trim() ? { segments: [{ quote: segQuote.trim(), comment: segComment.trim() }] } : {}) }));
-        await load(); setStars(0); setComment(""); setSegQuote(""); setSegComment(""); return r;
+        if (!!segQuote.trim() !== !!segComment.trim()) throw new Error("请同时填写引用和段评");
+        const r = unwrap(await remote.rateChapter(sessionId, { readerId: effReader, bookId: effBook, chapterId: effChapter, revision, contextId, stars, comment: comment.trim(), status, ...(status === "drop" ? { dropReasonCode: dropReason } : {}), ...(segQuote.trim() && segComment.trim() ? { segments: [{ quote: segQuote.trim(), comment: segComment.trim() }] } : {}) }));
+        resetFeedback(); await load(); return r;
       }, "评分已记录");
       const doReview = () => run(async () => {
         if (!effReader || !effBook || !effChapter) throw new Error("先选读者、书和章");
-        const r = unwrap(await remote.reviewChapter(sessionId, { readerId: effReader, bookId: effBook, chapterId: effChapter }));
+        const r = unwrap(await remote.reviewChapter(sessionId, { readerId: effReader, bookId: effBook, chapterId: effChapter, revision, contextId }));
         await load(); return r;
       }, "读者评审完成");
       const doReport = (write = false) => run(async () => { const r = unwrap(await remote.report(sessionId, { date: reportDate || undefined, write })); setReportText(r.markdown ?? ""); setReportFile(r.file ?? ""); await load(); return r; }, write ? "日报已保存" : "");
       const doImportUrl = () => run(async () => {
         for (const k of ["bookId", "bookTitle", "chapterId", "chapterTitle", "url"]) if (!String(uil[k] || "").trim()) throw new Error(`填一下 ${k}`);
-        const r = unwrap(await remote.importUrl(sessionId, { ...uil, sequenceNumber: Number(uil.sequenceNumber) || 1 }));
+        const r = unwrap(await remote.importUrl(sessionId, { ...uil, sequenceNumber: Number(uil.sequenceNumber) }));
         await load(); return r;
       }, "已从链接导入");
       const doFind = () => run(async () => {
@@ -276,7 +300,7 @@ window.__ModuleLoader__.load({
       const profilePane = h(React.Fragment, null,
         readers.length === 0 ? h("div", { style: S.card }, h("div", { style: S.empty }, "还没有读者档案。创建一个属于你的阅读人格。"))
           : h("div", { style: S.card }, h("div", { style: S.label, marginTop: 0 }, "读者档案（跨书共享）"),
-              readers.map((r) => h("button", { key: r.id, type: "button", style: S.readerBtn(r.id === effReader), onClick: () => setReaderId(r.id) },
+              readers.map((r) => h("button", { key: r.id, type: "button", style: S.readerBtn(r.id === effReader), onClick: () => { if (effReader !== r.id) resetFeedback(); setReaderId(r.id); } },
                 h("span", { style: S.avatar(r.id === effReader) }, String(r.name ?? "?").slice(0, 1)),
                 h("span", { style: { flex: 1, minWidth: 0 } },
                   h("div", { style: { fontSize: 12.5, fontWeight: 600 } }, String(r.name ?? r.id)),
@@ -325,11 +349,19 @@ window.__ModuleLoader__.load({
       const bookPane = h(React.Fragment, null,
         h("div", { style: S.card },
           h("div", { style: S.label, marginTop: 0 }, "当前作品"),
-          h("select", { style: S.input, value: effBook, onChange: (e) => { setBookId(e.target.value); setChapterId(""); setStars(0); setComment(""); } },
+          h("select", { style: S.input, value: effBook, onChange: (e) => { setBookId(e.target.value); setChapterId(""); resetFeedback(); } },
             books.length === 0 ? h("option", { value: "" }, "（还没有书稿，先在下面导入）") : books.map((b) => h("option", { key: b.bookId, value: b.bookId }, b.title || b.bookId))),
           h("div", { style: { height: 6 } }),
-          h("select", { style: S.input, value: effChapter, onChange: (e) => setChapterId(e.target.value) },
+          h("select", { style: S.input, value: effChapter, onChange: (e) => { setChapterId(e.target.value); resetFeedback(); } },
             chapters.length === 0 ? h("option", { value: "" }, "（暂无章节）") : chapters.map((c) => h("option", { key: c.chapterId, value: c.chapterId }, `第 ${c.sequenceNumber} 章 · ${c.title}`)))),
+        viewError ? h("div", { style: S.error }, viewError) : null,
+        activeView ? h("div", { style: S.card },
+          h("div", { style: S.label }, activeView.excerptOnly ? "公开页摘录" : "本章正文"),
+          h("div", { style: { maxHeight: 260, overflowY: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.8 } }, activeView.content),
+          h("div", { style: S.label }, "读者分歧"),
+          h("div", { style: { fontSize: 12, color: T.muted } }, activeView.comparison.notes.join(" · ")),
+          activeView.comparison.rows.map((row) => h("div", { key: row.readerId, style: { marginTop: 6, fontSize: 12.5 } },
+            row.readerName + " · " + row.stars + " 星 · " + row.chapterComment))) : null,
         selReader ? null : h("div", { style: S.empty }, "先在「阅读档案」建一个读者。"),
         h("div", { style: S.card },
           h("div", { style: S.label, marginTop: 0 }, "阅读反馈"),
@@ -342,12 +374,12 @@ window.__ModuleLoader__.load({
           h("div", { style: { ...S.row, marginTop: 8 } },
             h("select", { style: { ...S.input, flex: 1 }, value: status, onChange: (e) => setStatus(e.target.value) },
               h("option", { value: "follow" }, "继续追"), h("option", { value: "watch" }, "先观望"), h("option", { value: "drop" }, "弃书")),
-            h("button", { type: "button", style: S.primary, onClick: doRate, disabled: busy }, "记录评分")),
+            h("button", { type: "button", style: S.primary, onClick: doRate, disabled: busy || !selChapter || activeView?.excerptOnly }, "记录评分")),
           status === "drop" ? h("select", { style: { ...S.input, marginTop: 6 }, value: dropReason, onChange: (e) => setDropReason(e.target.value) },
             h("option", { value: "slow_pacing" }, "原因：节奏拖沓"), h("option", { value: "character_break" }, "原因：人设崩塌"),
             h("option", { value: "logic_error" }, "原因：逻辑问题"), h("option", { value: "prose" }, "原因：文笔劝退"),
             h("option", { value: "formulaic" }, "原因：套路化"), h("option", { value: "genre_mismatch" }, "原因：题材不合"), h("option", { value: "other" }, "原因：其他")) : null,
-          h("button", { type: "button", style: { ...S.ghost, marginTop: 8, width: "100%", opacity: data?.modelConfigured ? 1 : 0.55 }, onClick: doReview, disabled: busy || !data?.modelConfigured, title: data?.modelConfigured ? "调用模型评审本章" : "未配置 READER_LLM_BASE_URL / READER_LLM_MODEL" },
+          h("button", { type: "button", style: { ...S.ghost, marginTop: 8, width: "100%", opacity: data?.modelConfigured ? 1 : 0.55 }, onClick: doReview, disabled: busy || !selChapter || activeView?.excerptOnly || !data?.modelConfigured, title: data?.modelConfigured ? "调用模型评审本章" : "未配置 READER_LLM_BASE_URL / READER_LLM_MODEL" },
             data?.modelConfigured ? "真实模型评审本章" : "真实评审未配置模型"),
           data?.modelConfigured ? null : h("div", { style: { color: T.muted, fontSize: 11.5, marginTop: 6, lineHeight: 1.5 } }, "启用真实评审：设置 READER_LLM_BASE_URL / READER_LLM_MODEL（可选 READER_LLM_API_KEY）后重启 DSH。手工评分不受影响。")),
         importCard,

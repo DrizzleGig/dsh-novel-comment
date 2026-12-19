@@ -23,7 +23,7 @@ export type {
 } from "./service.ts";
 export { planLegacyMigration, applyLegacyMigration } from "./migration.ts";
 export type { MigrationPlan, MigrationResult } from "./migration.ts";
-export { fakeReview, FakeSource } from "../reader/index.ts";
+export { fakeReview, FakeSource, splitParagraphs, locateAnchor } from "../reader/index.ts";
 export { tagCatalog, canonicalTag, resolveTag, TAG_CATEGORIES, TAG_ALIASES, tagsByCategory } from "../reader/index.ts";
 export type { TagCatalog, TagCategory } from "../reader/index.ts";
 export type { FakeReviewInput } from "../reader/index.ts";

@@ -102,6 +102,7 @@ export function validateSegmentComments(value: unknown): SegmentComment[] {
 }
 
 export interface RatingDraft {
+  expectedContext?: string | null;
   readerId: string;
   target: RatingTarget;
   stars: unknown;

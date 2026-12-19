@@ -135,6 +135,7 @@ export interface TokenUsage {
 }
 
 export interface ChapterRating {
+  contextId?: string;
   schemaVersion: 2;
   id: string;
   readerId: string;
@@ -252,6 +253,8 @@ export const DEFAULT_READER_QUOTA: QuotaLimits = {
 /* -------------------------------- 书与章节 -------------------------------- */
 
 export interface BookRecord {
+  /** 升序记录各章所依赖的前文版本。改稿仅更新该章起的区间。 */
+  contexts?: Array<{ from: number; id: string }>;
   schemaVersion: 2;
   bookId: string;
   title: string;

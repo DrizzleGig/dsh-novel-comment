@@ -36,6 +36,8 @@ export interface JournalRun {
   rating?: ChapterRating;
   reviewMemoryAfter?: ReviewMemory;
   requestId?: string;
+  requestKey?: string;
+  repaired?: boolean;
 }
 
 const PENDING = "journal/pending";

@@ -35,7 +35,7 @@ export function assertReviewOrder(memory: ReviewMemory | null, targetChapterNumb
   if (!Number.isInteger(targetChapterNumber) || targetChapterNumber < 1) {
     throw new ReadingOrderError(`章节号必须是 >=1 的整数，收到 ${targetChapterNumber}`, 1, targetChapterNumber);
   }
-  if (targetChapterNumber === 1) return;
+  if (targetChapterNumber === 1 && !memory) return;
   if (!memory) {
     throw new ReadingOrderError(`还没有评审链记忆，不能直接评审第 ${targetChapterNumber} 章`, 1, targetChapterNumber);
   }

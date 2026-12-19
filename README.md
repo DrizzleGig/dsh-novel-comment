@@ -1,12 +1,12 @@
 # dsh-novel-comment · AI 读者
 
 [![npm](https://img.shields.io/npm/v/dsh-novel-comment?color=cb3837&label=npm&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-novel-comment)
-[![license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/DrizzleGig/dsh-novel-comment?style=social)](https://github.com/DrizzleGig/dsh-novel-comment)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/DrizzleGig/dsh-novel-comment/blob/main/LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/DrizzleGig/dsh-novel-comment?style=social)](https://github.com/DrizzleGig/dsh-novel-comment/stargazers)
 
 DSH 插件：**一屋子只读到这一章的 AI 读者**。他们按自己的口味读你的稿子，给 **1–5 星 + 章评 + 段评**，追更或弃书，并把偏好沉淀成可复用的口味档案与按序评审链。
 
-> 当前版本 **`0.5.5`**：5 个 Host 工具 + 右栏「AI 读者」面板（阅读档案 / 当前作品 / 日报 / 找书 四页签）。六类标签选择器（标签目录随包内置）、按标签找书、四档面板底色。默认模拟；配置模型端点后才真正调用模型。
+> 当前版本 **`0.5.6`**：5 个 Host 工具 + 右栏「AI 读者」面板（阅读档案 / 当前作品 / 日报 / 找书 四页签）。六类标签选择器（标签目录随包内置）、按标签找书、四档面板底色。默认模拟；配置模型端点后才真正调用模型。
 
 ## 安装
 
@@ -77,7 +77,7 @@ DSH 插件：**一屋子只读到这一章的 AI 读者**。他们按自己的�
 
 ## 共同作者
 
-0.5.5 共同作者：[MiyueWinter](https://github.com/MiyueWinter) —— 文案、测试、设计与开发。
+[@MiyueWinter](https://github.com/MiyueWinter) —— 文案、测试、设计与开发。
 
 ## 喜欢它？
 
