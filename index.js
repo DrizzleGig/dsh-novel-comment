@@ -122,7 +122,7 @@ const tools = [
         );
         return {
           readers: withTaste,
-          books: books.map((b) => ({ bookId: b.bookId, title: b.title, chapters: undefined })),
+          books: books.map((b) => ({ bookId: b.bookId, title: b.title })),
           dataRoot: service.dataRoot,
         };
       }
@@ -293,7 +293,7 @@ const tools = [
   {
     name: "reader_report",
     description:
-      "生成某天的读者日报（按本地日期）：读了哪几本、星级、一句话、跳过/弃书原因。默认同时写 .dsh-novel-comment/reports/<date>.md。",
+      "汇总所有读者在本地日期当天的有效评分，按作品和章节去重，列出最远评到的章节和最新评分。默认写入 .dsh-novel-comment/reports/<date>.md。",
     parameters: {
       type: "object",
       properties: {

@@ -37,7 +37,12 @@ window.__ModuleLoader__.load({
       const found = THEMES.find((t) => t.id === id) ?? THEMES[0];
       return { ...found, sans: '"Microsoft YaHei","PingFang SC",system-ui,sans-serif' };
     };
-    const unwrap = (r) => { if (r && r.ok === false) throw new Error(r.error?.message ?? r.message ?? "remote 调用失败"); return r?.data ?? r; };
+    const unwrap = (r) => {
+      if (r?.ok === false) throw new Error(r.error?.message ?? r.message ?? "remote 调用失败");
+      if (r?.ok === true && Object.hasOwn(r, "value")) return r.value;
+      return r?.data ?? r;
+    };
+    const sessionRetryMs = [150, 300, 600, 1200, 2000, 3000, 4000, 5000];
     const SHADOW = "0 2px 8px rgba(40,45,40,.05)";
     // 标签目录随构建写入（源：src/reader/tags.ts）；remote.tags 可用时会刷新，不可用时界面仍显示完整标签。
     const EMBEDDED_TAGS = /* TAG_CATALOG_BEGIN */{"categories":[{"id":"world","label":"题材 / 世界观","tags":["都市","仙侠","玄幻","奇幻","科幻","末世","历史","武侠","悬疑","灵异","游戏","电竞","校园","职场","娱乐圈","年代","军事","体育","赛博","克苏鲁","灵气复苏"]},{"id":"plot","label":"剧情机制","tags":["系统流","穿越","重生","穿书","快穿","无限流","诸天万界","签到流","直播流","种田","经营","复仇","探案","升级","无敌流","扮猪吃虎","废柴逆袭","龙傲天","群像冒险","单元剧"]},{"id":"romance","label":"感情结构与角色","tags":["单女主","多女主","后宫","无 CP","双强","群像","师徒","青梅竹马","先婚后爱","追妻火葬场","破镜重圆","暗恋","甜宠","虐恋","宫斗","宅斗","豪门"]},{"id":"pace","label":"节奏与结构","tags":["快节奏","慢热","强钩子","日常向","主线推进","伏笔密集","短平快","长篇铺陈"]},{"id":"style","label":"语气与风格","tags":["爽文","轻松搞笑","温馨治愈","暗黑压抑","严肃","考据","对白密集","描写细腻","第一人称","多视角"]},{"id":"boundary","label":"内容边界（只作偏好，不作风评）","tags":["主角性别","感情线有无","暴力程度","悲剧结局","系统是否拟人","是否虐主","烂尾预警"]}],"aliases":{"末日":"末世","惊悚":"灵异","赛博朋克":"赛博","系统文":"系统流","面板流":"系统流","魂穿":"穿越","身穿":"穿越","轮回流":"无限流","副本流":"无限流","碾压流":"无敌流","藏拙":"扮猪吃虎","低调流":"扮猪吃虎","1v1":"单女主","宠文":"甜宠","女强":"双强","男强":"双强","爽":"爽文","搞笑":"轻松搞笑","治愈":"温馨治愈","黑暗":"暗黑压抑"}}/* TAG_CATALOG_END */;
@@ -145,14 +150,13 @@ window.__ModuleLoader__.load({
       const [reportDate, setReportDate] = React.useState("");
       const [reportText, setReportText] = React.useState("");
       const [reportFile, setReportFile] = React.useState("");
-      const [found, setFound] = React.useState(null);
+      const [discovery, setDiscovery] = React.useState(null);
+      const searchVersion = React.useRef(0);
       const [uil, setUil] = React.useState({ bookId: "", bookTitle: "", chapterId: "c1", sequenceNumber: 1, chapterTitle: "第一章", url: "" });
       const [themeId, setThemeId] = React.useState(readTheme);
       const [catalog, setCatalog] = React.useState(EMBEDDED_TAGS);
       const [findTags, setFindTags] = React.useState([]);
       const [findExclude, setFindExclude] = React.useState([]);
-      const [findMeta, setFindMeta] = React.useState(null);
-      const [learned, setLearned] = React.useState({});
       const [tagEditor, setTagEditor] = React.useState("");
       const [editLiked, setEditLiked] = React.useState([]);
       const [editDisliked, setEditDisliked] = React.useState([]);
@@ -170,24 +174,53 @@ window.__ModuleLoader__.load({
         finally { setBusy(false); }
       }, []);
 
+      const pendingLoad = React.useRef(null);
       const load = React.useCallback(async () => {
-        if (!remote || !sessionId) { setError("面板服务还没挂载（remote.readerPanel 未注册）；请刷新或重装插件。"); setPhase("error"); return; }
+        pendingLoad.current?.();
+        let cancelled = false, timer;
+        pendingLoad.current = () => { cancelled = true; clearTimeout(timer); };
         setPhase("loading");
-        try { setData(unwrap(await remote.status(sessionId))); setPhase("ready"); setError(null); }
-        catch (e) { setPhase("error"); setError(`读取失败：${e instanceof Error ? e.message : String(e)}`); }
+        setError(null);
+        const read = async (attempt) => {
+          try {
+            if (!remote || !sessionId) throw new Error("面板服务尚未挂载，请刷新。");
+            const value = unwrap(await remote.status(sessionId));
+            if (cancelled) return;
+            if (value?.sessionPending) {
+              if (attempt >= sessionRetryMs.length) throw new Error("会话尚未就绪，请刷新或重新打开会话。");
+              timer = setTimeout(() => read(attempt + 1), sessionRetryMs[attempt]);
+              return;
+            }
+            if (!Array.isArray(value?.readers) || !Array.isArray(value?.books)) throw new Error("读者档案响应格式不正确。");
+            setData(value);
+            setPhase("ready");
+          } catch (e) {
+            if (!cancelled) {
+              setPhase("error");
+              setError(`读取失败：${e instanceof Error ? e.message : String(e)}`);
+            }
+          }
+        };
+        await read(0);
       }, [remote, sessionId]);
-      React.useEffect(() => { load(); }, [load]);
-      const loadTags = React.useCallback(async () => {
-        if (!remote || !sessionId) return;
-        try {
-          const value = unwrap(await remote.tags(sessionId));
-          if (value && Array.isArray(value.categories) && value.categories.length) setCatalog(value);
-        } catch (e) {
-          // 面板里已有构建时写入的标签目录，这里失败只记日志，不影响使用
-          console.warn("[novel-reader] remote.tags 不可用，使用内置标签目录", e);
-        }
-      }, [remote, sessionId]);
-      React.useEffect(() => { loadTags(); }, [loadTags]);
+      React.useEffect(() => {
+        load();
+        return () => pendingLoad.current?.();
+      }, [load]);
+      const ready = Boolean(data);
+      React.useEffect(() => {
+        if (!ready) return;
+        let cancelled = false;
+        (async () => {
+          try {
+            const value = unwrap(await remote.tags(sessionId));
+            if (!cancelled && Array.isArray(value?.categories) && value.categories.length) setCatalog(value);
+          } catch (e) {
+            if (!cancelled) console.warn("[novel-reader] remote.tags 不可用，使用内置标签目录", e);
+          }
+        })();
+        return () => { cancelled = true; };
+      }, [ready, remote, sessionId]);
       React.useEffect(() => {
         const on = () => setNarrow(window.innerWidth < 380);
         on();
@@ -208,6 +241,15 @@ window.__ModuleLoader__.load({
       const selReader = readers.find((r) => r.id === effReader);
       const selBook = books.find((b) => b.bookId === effBook);
       const selChapter = chapters.find((c) => c.chapterId === effChapter);
+      const tasteVersion = selReader?.tasteVersion;
+      React.useEffect(() => {
+        searchVersion.current++;
+        setDiscovery(null);
+        setTagEditor("");
+      }, [effReader, tasteVersion]);
+      const findMeta = discovery?.readerId === effReader && discovery.tasteVersion === tasteVersion ? discovery : null;
+      const found = findMeta?.books ?? null;
+      const learned = findMeta?.learned ?? {};
 
       const revision = selChapter?.revision;
       const contextId = selChapter?.contextId ?? null;
@@ -260,27 +302,26 @@ window.__ModuleLoader__.load({
         const r = unwrap(await remote.importUrl(sessionId, { ...uil, sequenceNumber: Number(uil.sequenceNumber) }));
         await load(); return r;
       }, "已从链接导入");
-      const doFind = () => run(async () => {
-        if (!effReader) throw new Error("先创建一个读者");
-        const r = unwrap(await remote.discover(sessionId, { readerId: effReader, limit: 3 }));
-        setFound(Array.isArray(r.books) ? r.books : []);
-        setFindMeta({ searchedTags: r.searchedTags ?? [], unknownTags: [] });
-        return r;
-      }, "找书完成");
-      const doTagSearch = () => run(async () => {
-        if (!findTags.length && !findExclude.length) throw new Error("至少选一个标签（喜好或雷点）");
-        const r = unwrap(await remote.search(sessionId, { readerId: effReader || undefined, tags: findTags, excludeTags: findExclude, limit: 5 }));
-        setFound(Array.isArray(r.books) ? r.books : []);
-        setFindMeta({ searchedTags: r.searchedTags ?? [], unknownTags: r.unknownTags ?? [] });
-        return r;
-      }, "按标签找书完成");
+      const findBooks = (byTags) => run(async () => {
+        if (!byTags && !effReader) throw new Error("先创建一个读者");
+        if (byTags && !findTags.length && !findExclude.length) throw new Error("至少选一个标签（喜好或雷点）");
+        const version = ++searchVersion.current;
+        const r = unwrap(byTags
+          ? await remote.search(sessionId, { readerId: effReader || undefined, tags: findTags, excludeTags: findExclude, limit: 5 })
+          : await remote.discover(sessionId, { readerId: effReader, limit: 3 }));
+        if (version !== searchVersion.current) return;
+        setDiscovery({ readerId: effReader, tasteVersion, books: Array.isArray(r.books) ? r.books : [],
+          searchedTags: r.searchedTags ?? [], unknownTags: r.unknownTags ?? [], learned: {} });
+        setToast(byTags ? "按标签找书完成" : "找书完成");
+      });
       const doShelfAdd = (book) => run(async () => {
         const r = unwrap(await remote.shelfAdd(sessionId, { bookId: book.bookId, title: book.title ?? book.bookId, author: book.author, tags: book.tags ?? [], sourceId: book.sourceId, sourceSite: book.sourceSite }));
         await load(); return r;
       }, "已加入书架（只存书目，不存正文）");
       const doLearn = (book, chapterId) => run(async () => {
         const r = unwrap(await remote.comments(sessionId, { bookId: book.bookId, chapterId: chapterId || "c1" }));
-        setLearned((prev) => ({ ...prev, [book.bookId]: r }));
+        setDiscovery((prev) => prev && prev === findMeta
+          ? { ...prev, learned: { ...prev.learned, [book.bookId]: r } } : prev);
         return r;
       }, "已读取评论区观察");
       const startTagEdit = (reader) => {
@@ -397,15 +438,16 @@ window.__ModuleLoader__.load({
         : [];
       const reportPane = h(React.Fragment, null,
         readBooks.length ? h("div", { style: S.card },
-          h("div", { style: S.label, marginTop: 0 }, "它读过的书"),
+          h("div", { style: S.label, marginTop: 0 }, `${selReader?.name ?? "当前读者"} 的最近评分`),
           h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 } },
             readBooks.slice(0, 8).map((item) => h("div", { key: `${item.readerId}:${item.bookId}`, style: { border: `1px solid ${T.line}`, borderRadius: 10, padding: 8, background: T.softer, minWidth: 0 } },
               h("div", { style: { fontWeight: 600, fontSize: 12.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, String(item.title ?? item.bookId)),
               h("div", { style: { color: T.muted, fontSize: 11, marginTop: 2 } }, `${item.stars} ★ · ${item.status === "drop" ? "弃书" : item.status === "watch" ? "观望" : "追更"} · ${item.ratings} 次 · 第 ${item.chapterNumber ?? "?"} 章`),
               item.comment ? h("div", { style: { fontSize: 11.5, marginTop: 4, lineHeight: 1.5, overflowWrap: "anywhere", wordBreak: "break-word" } }, String(item.comment).slice(0, 60)) : null)))) : null,
         h("div", { style: S.card },
+          h("div", { style: S.label }, "全体读者日报"),
           h("div", { style: S.row },
-            h("input", { style: { ...S.input, flex: 1 }, type: "date", value: reportDate, onChange: (e) => setReportDate(e.target.value) }),
+            h("input", { style: { ...S.input, flex: 1 }, type: "date", disabled: busy, value: reportDate, onChange: (e) => { setReportDate(e.target.value); setReportText(""); setReportFile(""); } }),
             h("button", { type: "button", style: S.primary, onClick: () => doReport(false), disabled: busy }, "生成"),
             h("button", { type: "button", style: S.ghost, onClick: () => doReport(true), disabled: busy }, "保存")),
           reportFile ? h("div", { style: { color: T.ok, fontSize: 11.5, marginTop: 6 } }, `已写入 ${reportFile}`) : null,
@@ -417,15 +459,15 @@ window.__ModuleLoader__.load({
                 if (!line.trim()) return null;
                 return h("div", { key: i, style: { margin: "2px 0" } }, line);
               }))
-            : h("div", { style: S.empty }, "今天还没有阅读记录，生成后这里会留下足迹。")));
+            : h("div", { style: S.empty }, "点击生成，查看全体读者当天的有效评分。")));
 
       const findPane = h(React.Fragment, null,
         h("div", { style: S.card },
           h("div", { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, "按标签找书"),
           h("div", { style: { ...S.empty, padding: "0 0 8px" } }, "喜好标签加权匹配，雷点直接排除。"),
           h(TagPicker, { S, T, catalog, liked: findTags, disliked: findExclude, onLiked: setFindTags, onDisliked: setFindExclude }),
-          h("button", { type: "button", style: { ...S.primary, width: "100%", marginTop: 8 }, onClick: doTagSearch, disabled: busy }, "按标签找 5 本"),
-          h("button", { type: "button", style: { ...S.ghost, width: "100%", marginTop: 6 }, onClick: doFind, disabled: busy }, `按「${selReader?.name ?? "当前读者"}」的口味找 3 本`)),
+          h("button", { type: "button", style: { ...S.primary, width: "100%", marginTop: 8 }, onClick: () => findBooks(true), disabled: busy }, "按标签找 5 本"),
+          h("button", { type: "button", style: { ...S.ghost, width: "100%", marginTop: 6 }, onClick: () => findBooks(false), disabled: busy }, `按「${selReader?.name ?? "当前读者"}」的口味找 3 本`)),
         findMeta ? h("div", { style: { fontSize: 11, color: T.muted, margin: "0 2px 8px" } },
           `搜索标签：${(findMeta.searchedTags ?? []).join("、") || "—"}${Array.isArray(findMeta.unknownTags) && findMeta.unknownTags.length ? ` · 未收录：${findMeta.unknownTags.join("、")}` : ""}`) : null,
         h("div", { style: S.card },
@@ -457,7 +499,8 @@ window.__ModuleLoader__.load({
                     `关注点：${(learned[b.bookId].hints ?? []).join("；") || "暂时没有可用的评论区信号"}`)
                 : null); }));
 
-      const pane = tab === "profile" ? profilePane : tab === "book" ? bookPane : tab === "report" ? reportPane : findPane;
+      const pane = !ready ? (phase === "loading" ? h("div", { style: S.empty }, "正在加载会话和读者档案…") : null)
+        : tab === "profile" ? profilePane : tab === "book" ? bookPane : tab === "report" ? reportPane : findPane;
 
       return h("div", { style: S.root },
         h("div", { style: S.head },
@@ -467,7 +510,7 @@ window.__ModuleLoader__.load({
               key: theme.id, type: "button", title: `底色：${theme.label}`, "aria-label": `底色：${theme.label}`, onClick: () => chooseTheme(theme.id),
               style: { width: 15, height: 15, borderRadius: "50%", padding: 0, cursor: "pointer", border: `2px solid ${themeId === theme.id ? T.accent : "transparent"}`, background: theme.bg, boxShadow: `inset 0 0 0 1px ${theme.line}` },
             })),
-            h("button", { type: "button", style: S.iconBtn, onClick: () => { load(); loadTags(); }, disabled: busy }, "刷新"))),
+            h("button", { type: "button", style: S.iconBtn, onClick: () => load(), disabled: busy }, "刷新"))),
         h("div", { style: S.sub }, "口味是跨书资产 · 星级与章评只属于当前这本书"),
         h("div", { style: S.tabs },
           narrow && tab !== "find"
@@ -477,7 +520,7 @@ window.__ModuleLoader__.load({
         error ? h("div", { style: S.error }, error) : null,
         toast ? h("div", { style: S.ok }, toast) : null,
         pane,
-        h("div", { style: { display: "flex", gap: 8, color: T.muted, fontSize: 11.5, marginTop: 12, borderTop: `1px solid ${T.line}`, paddingTop: 8 } },
+        ready && h("div", { style: { display: "flex", gap: 8, color: T.muted, fontSize: 11.5, marginTop: 12, borderTop: `1px solid ${T.line}`, paddingTop: 8 } },
           h("span", null, `${quota.date ?? "—"} · 章 ${quota.chapters ?? 0}/${quota.maxChapters ?? 0}`),
           h("span", null, `token ${quota.tokens ?? 0}/${quota.maxTokens ?? 0}`),
           h("span", { style: { marginLeft: "auto" } }, selReader && selChapter ? `${selReader.name} · 第 ${selChapter.sequenceNumber} 章` : "")),
@@ -508,7 +551,8 @@ window.__ModuleLoader__.load({
           scoped.effect(() => tabs.register({ id: TAB_ID, kind: TAB_KIND, priority: "extension", keepMounted: true, title: () => "AI 读者",
             guide: [{ id: TAB_ID, order: 20, title: () => "AI 读者", description: () => "读者档案、当前作品与日报" }] }), "novel-reader: tab type");
           scoped.effect(() => scoped.slots.inject("sidebar.right.pane.tab", () => scoped.slots.register(
-            { name: "sidebar.right.pane.tab", key: TAB_ID, inject: (sessionId) => ({ sessionId, remote }) }, ReaderPanel)), "novel-reader: tab body");
+            { name: "sidebar.right.pane.tab", key: TAB_ID, inject: (sessionId) => ({ sessionId, remote }) },
+            (props) => h(ReaderPanel, { ...props, key: props.sessionId }))), "novel-reader: tab body");
           scoped.effect(() => scoped.slots.inject("conversation.session.header.utilities", () => scoped.slots.register(
             { name: "conversation.session.header.utilities", id: "dsh-novel-comment-open", order: 36,
               inject: () => ({ open: () => { try { right.openTab(TAB_KIND); } catch (e) { console.error("[novel-reader] openTab", e); } } }) }, OpenButton)), "novel-reader: header button");

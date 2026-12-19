@@ -277,3 +277,45 @@ test("模型未给用量，修复两次均记估算与未知次数", async (t) =
   assert.ok(next.usage.global.tokens > 0);
   assert.equal(next.usage.global.chapters, 1);
 });
+
+test("书单可无损往返 JSON，包含默认动作与显式 list", async (t) => {
+  const { reader_books } = await tools(t);
+  await reader_books({ action: "create", templateId: "plot" });
+  await reader_books({ action: "import", ...chapter(1), title: "书", chapterTitle: "章" });
+  for (const args of [{}, { action: "list" }]) {
+    const value = await reader_books(args);
+    assert.deepEqual(value.books, [{ bookId: "b", title: "书" }]);
+    assert.deepEqual(JSON.parse(JSON.stringify(value)), value);
+  }
+});
+
+test("日报区分去重章数、最远章和最新评分，改稿后排除失效评分", async (t) => {
+  let now = Date.parse("2026-12-20T01:00:00Z");
+  const { s, r, review } = await setup(t, { clock: () => new Date(now++) });
+  await review(1);
+  await review(2);
+  const other = await s.createReaderFromTemplate("plot");
+  await review(1, () => "后来者", "other", other.id);
+  const daily = await s.buildDailyReport();
+  assert.match(daily, /1 本、共 2 章/);
+  assert.match(daily, /最远评到第 2 章/);
+  assert.match(daily, /最新评分来自第 1 章/);
+  assert.match(daily, /后来者/);
+  await s.importChapter(chapter(1, "新稿"));
+  assert.match(await s.buildDailyReport(), /0 本、共 0 章/);
+  assert.equal((await s.listRatings({ readerId: r.id })).length, 2);
+});
+
+test("手评跳章和重复评分只计一章，同名章节跨书分计，按本地日期统计", async t => {
+  const { reader_books, reader_rate, reader_report } = await tools(t);
+  const { reader } = await reader_books({ action: "create", templateId: "plot" });
+  for (const bookId of ["a", "b"]) {
+    await reader_books({ action: "import", ...chapter(9), bookId, title: bookId, chapterTitle: "九" });
+    for (const stars of [3, 5]) {
+      const rating = await reader_rate({ readerId: reader.id, bookId, chapterId: "c9", stars, status: "watch", chapterComment: "评价" });
+      assert.ok(rating.ratingId);
+    }
+  }
+  assert.match((await reader_report({write: false})).markdown, /2 本、共 2 章/);
+  assert.match((await reader_report({date: "2000-01-01", write: false})).markdown, /0 本、共 0 章/);
+});

@@ -1534,22 +1534,31 @@ export class ReaderService {
   async buildDailyReport(date = this.localDate()): Promise<string> {
     this.assertDate(date);
     const ratings = await this.currentRatings();
-    const byBook = new Map<string, ChapterRating>();
+    const byBook = new Map<string, { latest: ChapterRating; chapters: Map<string, number> }>();
     for (const rating of ratings) {
       if (this.localDateOf(rating.createdAt) !== date) continue;
-      const key = `${rating.target.bookId}`;
-      const current = byBook.get(key);
-      if (!current || current.createdAt < rating.createdAt) byBook.set(key, rating);
+      const { bookId, chapterId } = rating.target;
+      let group = byBook.get(bookId);
+      const number = group?.chapters.get(chapterId) ?? (rating.target.kind === "manuscript"
+        ? rating.target.chapterNumber : (await this.getChapter(bookId, chapterId))?.sequenceNumber);
+      if (number === undefined) continue;
+      if (!group) {
+        group = { latest: rating, chapters: new Map() };
+        byBook.set(bookId, group);
+      }
+      group.chapters.set(chapterId, number);
+      if (group.latest.createdAt < rating.createdAt) group.latest = rating;
     }
     const entries: DailyReportEntry[] = [];
-    for (const rating of byBook.values()) {
+    for (const { latest: rating, chapters } of byBook.values()) {
       const book = await this.getBook(rating.target.bookId);
-      const chapter = await this.getChapter(rating.target.bookId, rating.target.chapterId);
       entries.push({
         bookId: rating.target.bookId,
         title: book?.title ?? rating.target.bookId,
         author: book?.author,
-        readToChapter: chapter?.sequenceNumber ?? 1,
+        readToChapter: Math.max(...chapters.values()),
+        chapterCount: chapters.size,
+        latestChapter: chapters.get(rating.target.chapterId),
         stars: rating.stars,
         status: rating.status,
         note: rating.chapterComment,
