@@ -136,6 +136,9 @@ export interface TokenUsage {
 
 export interface ChapterRating {
   contextId?: string;
+  /** 只记录前文版本与实际评审条件的指纹，旧评分缺失时不能假定条件相同。 */
+  precedingContext?: string | null;
+  reviewConditions?: string;
   schemaVersion: 2;
   id: string;
   readerId: string;

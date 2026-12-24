@@ -1,4 +1,6 @@
 import path from "node:path";
+import { trackEffect, recordEffect, type EffectQuery, type CheckInput } from "./effects.ts";
+import { collectInsights, decisionChange, evidenceText, validateDecisions, type DecisionFile, type DecisionInput } from "./insights.ts";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -119,6 +121,8 @@ export interface ImportBookInput {
 export interface ImportChapterInput {
   bookId: string;
   chapterId: string;
+  /** 侧栏确认的原版本。0 表示只允许新建，未指定则保留工具导入语义。 */
+  expectedRevision?: number;
   sequenceNumber: number;
   title: string;
   content: string;
@@ -138,7 +142,7 @@ export interface QuotaSnapshot {
   limits: { global: QuotaLimits; reader: QuotaLimits };
 }
 
-function contextId(book: BookRecord | null, sequence: number): string | undefined {
+export function contextId(book: BookRecord | null, sequence: number): string | undefined {
   let id: string | undefined;
   for (const range of book?.contexts ?? []) {
     if (range.from > sequence) break;
@@ -807,7 +811,7 @@ export class ReaderService {
       const { chapter, changed } = await this.storeChapterLocked(book, {
         ...this.chapterFields(input), title: input.title, contentHash: sha256Hex(normalized),
         wordCount: [...normalized.replace(/\s+/g, "")].length,
-      }, normalized);
+      }, normalized, input.expectedRevision);
       return { changed, revision: chapter.revision, contentHash: chapter.contentHash, wordCount: chapter.wordCount };
     });
   }
@@ -825,11 +829,14 @@ export class ReaderService {
       importedAt: this.clock().toISOString() };
   }
 
-  private async storeChapterLocked(book: BookRecord, fields: Omit<ChapterRecord, "revision">, content?: string) {
+  private async storeChapterLocked(book: BookRecord, fields: Omit<ChapterRecord, "revision">, content?: string, expectedRevision?: number) {
     await this.ensureJournalClean();
     const { bookId } = book;
     const { chapterId, sequenceNumber, contentHash } = fields;
     const current = await this.getChapter(bookId, chapterId);
+    if (expectedRevision !== undefined && expectedRevision !== (current?.revision ?? 0)) {
+      throw new Error("章节版本已变化，请刷新后核对再导入");
+    }
     if (current && current.sequenceNumber !== sequenceNumber) throw new Error("不支持直接修改已导入章节的序号");
     if (current && current.contentOrigin !== fields.contentOrigin && (current.contentOrigin === "public-page" ||
         fields.contentOrigin === "public-page")) throw new Error("章节来源冲突，请使用新的章节 ID");
@@ -852,7 +859,7 @@ export class ReaderService {
     }
     // 版本文件写好后才发布提交意图。意图存在时，重启或下一次写入先完成该次导入。
     await writeJson(this.chapterContentFile(bookId, chapterId, revision), {
-      chapterId, revision, contentHash,
+      chapterId, revision, contentHash, title: chapter.title,
       ...(content === undefined ? { excerptOnly: true, excerpt: fields.excerpt } : { content }),
     });
     const pending: PendingImport = { book, chapter, invalidate: !!current };
@@ -946,6 +953,22 @@ export class ReaderService {
     const rev = revision ?? meta.revision;
     const data = await readJsonStrict<{ content: string }>(this.chapterContentFile(bookId, chapterId, rev));
     return data?.content ?? null;
+  }
+
+  /** 历史版本必须仍属于这一本书的这章作者稿，不能从当前标题推断旧版标题。 */
+  async manuscriptVersion(bookId: string, chapterId: string, revision: number) {
+    const chapter = await this.getChapter(bookId, chapterId);
+    if (!chapter || chapter.contentOrigin === "public-page" || !Number.isSafeInteger(revision) ||
+        revision < 1 || revision > chapter.revision) throw new Error("无效的作者稿版本");
+    const saved = await readJsonStrict<{chapterId:string; revision:number; contentHash:string; content?:string; title?:string}>(
+      this.chapterContentFile(bookId, chapterId, revision));
+    if (!saved?.content || saved.chapterId !== chapterId || saved.revision !== revision ||
+        saved.contentHash !== sha256Hex(saved.content) ||
+        (revision === chapter.revision && saved.contentHash !== chapter.contentHash)) {
+      throw new Error("版本正文缺失或已变动，无法可靠对照");
+    }
+    return { revision, content: saved.content, contentHash: saved.contentHash,
+      title: saved.title ?? (revision === chapter.revision ? chapter.title : null) };
   }
 
   async listChapters(bookId: string): Promise<ChapterRecord[]> {
@@ -1143,7 +1166,9 @@ export class ReaderService {
       }
       // 防剧透：第 N 章必须有第 N−1 章的有效评审记忆
       if (chapter.contentOrigin === "public-page") throw new Error("公开页摘录不能作为作者稿评分");
-      rating.contextId = contextId(await this.getBook(rating.target.bookId), chapter.sequenceNumber);
+      const book = await this.getBook(rating.target.bookId);
+      rating.contextId = contextId(book, chapter.sequenceNumber);
+      rating.precedingContext = contextId(book, chapter.sequenceNumber - 1) ?? null;
       if (draft.expectedContext !== undefined && draft.expectedContext !== (rating.contextId ?? null)) {
         throw new Error("前文已改稿，请刷新后评分");
       }
@@ -1237,6 +1262,93 @@ export class ReaderService {
       });
     }
     return compareRatings({ bookId: input.bookId, chapterId: input.chapterId, targetRevision: input.revision, items });
+  }
+
+  private async decisionFile(bookId: string) {
+    const book = await this.getBook(bookId);
+    if (!book) throw new Error("作品不存在，请刷新");
+    const file = this.safePath("books", bookId, "decisions.json");
+    const saved = await readJsonStrict<DecisionFile>(file);
+    if (saved === null && existsSync(file)) throw new Error("修改清单异常，未覆盖原记录");
+    const items = saved !== null ? validateDecisions(saved, bookId) : [];
+    return { book, file, items };
+  }
+
+  private async reviewDesk(bookId: string) {
+    const { book, file, items } = await this.decisionFile(bookId);
+    const [chapters, readers, ratings] = await Promise.all([
+      this.listChapters(bookId), this.listReaders(), this.currentRatings({bookId}),
+    ]);
+    const desk = collectInsights(bookId, chapters, readers, ratings, items, n => contextId(book, n) ?? null);
+    return { ...desk, file, items };
+  }
+
+  async insightView(input: { bookId: string; chapterId: string; revision: number; contextId: string | null }) {
+    const { decisions, rows, people, firstDrops, reasons } = await this.reviewDesk(input.bookId);
+    const selected = rows.find(c => c.chapterId === input.chapterId);
+    if (!selected || selected.revision !== input.revision || selected.contextId !== input.contextId)
+      throw new Error("本章或前文已变化，请刷新");
+    // 全书只传章节统计、短评和清单。段评按章传，版本正文只在点击定位时读取。
+    return { decisions, people, firstDrops, reasons, groups: selected.groups,
+      rows: rows.map(({ groups, ...row }) => ({ ...row, groupCount: groups.length })) };
+  }
+
+  async saveDecision(input: DecisionInput) {
+    return this.withWriteLock(async () => {
+      await this.ensureJournalClean();
+      const desk = await this.reviewDesk(input.bookId);
+      const item = decisionChange(desk, input, this.clock().toISOString());
+      if (!input.version && item.paragraph !== null) {
+        const manuscript = await this.manuscriptVersion(input.bookId, item.chapterId, item.revision);
+        for (const i of item.voices.keys()) await evidenceText(item, i, async () => manuscript);
+      }
+      const items = [item, ...desk.items.filter(d => d.id !== item.id)];
+      await writeJson(desk.file, { schemaVersion: 1, bookId: input.bookId, items });
+      return { ...item, stale: input.stale };
+    });
+  }
+
+  async decisionSource(input: { bookId: string; id: string; index: number }) {
+    const { decisions, candidates } = await this.reviewDesk(input.bookId);
+    const saved = decisions.find(d => d.id === input.id);
+    const entry = saved ?? candidates.get(input.id);
+    const original = await evidenceText(entry, input.index, (id, version) => this.manuscriptVersion(input.bookId, id, version));
+    return { ...original, stale: saved?.stale ?? "" };
+  }
+
+  private async effectData(input: EffectQuery) {
+    const { bookId, chapterId, id, revision } = input;
+    const { book, file, items } = await this.decisionFile(bookId);
+    const item = items.find(d => d.id === id && d.chapterId === chapterId);
+    if (!item) throw new Error("找不到对应的清单记录，请刷新");
+    const chapter = await this.getChapter(bookId, chapterId);
+    if (!chapter || chapter.contentOrigin === "public-page" || chapter.sequenceNumber !== item.number ||
+        revision !== chapter.revision || (contextId(book, item.number) ?? null) !== input.contextId)
+      throw new Error("本章或前文已改稿，请刷新后重新追踪");
+    const [old, current, history, readers] = await Promise.all([
+      this.manuscriptVersion(bookId, chapterId, item.revision), this.manuscriptVersion(bookId, chapterId, revision),
+      this.listRatings({ bookId, chapterId }), this.listReaders(),
+    ]);
+    const latest = await this.getChapter(bookId, chapterId);
+    if (latest?.revision !== revision || latest.contentHash !== current.contentHash ||
+        (contextId(await this.getBook(bookId), item.number) ?? null) !== input.contextId)
+      throw new Error("读取期间稿件已变化，请刷新后重新追踪");
+    return { view: trackEffect(input, item, old, current, history, readers), file, items };
+  }
+
+  async effectView(input: EffectQuery) {
+    return (await this.effectData(input)).view;
+  }
+
+  async saveEffect(input: CheckInput) {
+    return this.withWriteLock(async () => {
+      await this.ensureJournalClean();
+      const { view, file, items } = await this.effectData(input);
+      const saved = recordEffect(view, input, this.clock().toISOString());
+      await writeJson(file, { schemaVersion: 1, bookId: input.bookId,
+        items: items.map(d => d.id === saved.id ? saved : d) });
+      return { version: saved.version, check: saved.checks![0]! };
+    });
   }
 
   /* -------------------------------- 记忆 ------------------------------- */
@@ -1368,6 +1480,8 @@ export class ReaderService {
     chapterId: string;
     expectedRevision?: number;
     expectedContext?: string | null;
+    expectedReaderRevision?: number;
+    expectedGoal?: { chapterId: string; revision: number; contextId: string | null };
     port?: ReviewModelPort;
     requestId?: string;
     signal?: AbortSignal;
@@ -1380,6 +1494,16 @@ export class ReaderService {
     if (!port) throw new Error("没有配置评审模型端口（reviewPort），只能使用模拟读者");
     const reader = await this.requireReader(input.readerId);
     if (reader.status !== "active") throw new Error(`读者 ${reader.id} 当前不是 active，不能评审`);
+    const verifyPlan = async () => {
+      if (!input.expectedGoal) return;
+      const goal = input.expectedGoal;
+      const chapter = await this.getChapter(input.bookId, goal.chapterId);
+      const profile = await this.requireReader(reader.id);
+      if (!chapter || chapter.revision !== goal.revision ||
+          (contextId(await this.getBook(input.bookId), chapter.sequenceNumber) ?? null) !== goal.contextId ||
+          profile.revision !== input.expectedReaderRevision || profile.revision !== reader.revision ||
+          profile.status !== "active") throw new Error("试读目标或读者已变化，请刷新后重新预览");
+    };
     const snapshot = await this.withWriteLock(async () => {
       await this.ensureJournalClean();
       await this.consumeInvalidations(input.bookId);
@@ -1387,7 +1511,10 @@ export class ReaderService {
       if (!chapter) throw new Error(`章节不存在：${input.bookId}/${input.chapterId}`);
       if (chapter.contentOrigin === "public-page") throw new Error("公开页只保存了短摘录，不能做完整评审");
       const reviewMemory = await this.getReviewMemory(reader.id, input.bookId);
-      const context = contextId(await this.getBook(input.bookId), chapter.sequenceNumber);
+      const book = await this.getBook(input.bookId);
+      const context = contextId(book, chapter.sequenceNumber);
+      const precedingContext = contextId(book, chapter.sequenceNumber - 1) ?? null;
+      await verifyPlan();
       if ((input.expectedRevision !== undefined && input.expectedRevision !== chapter.revision) ||
           (input.expectedContext !== undefined && input.expectedContext !== (context ?? null))) {
         throw new Error("稿件已变化，请刷新后评审");
@@ -1401,7 +1528,7 @@ export class ReaderService {
       if (!taste) throw new Error(`读者 ${reader.id} 没有口味档案`);
       const content = await this.getChapterContent(input.bookId, input.chapterId, chapter.revision);
       if (!content || sha256Hex(content) !== chapter.contentHash) throw new Error("章节正文缺失或指纹不一致");
-      return { chapter, reviewMemory, context, requestKey, taste, content };
+      return { chapter, reviewMemory, context, precedingContext, requestKey, taste, content };
     });
     if (snapshot.cached) return snapshot.cached;
     const { chapter, reviewMemory, context, requestKey, taste, content } = snapshot;
@@ -1409,10 +1536,13 @@ export class ReaderService {
     let inputs = 0;
     let outputs = 0;
     let unknown = false;
+    let reviewConditions: string | undefined;
     // 每次调用独立结算，后续解析失败、修复重试或改稿取消都不能抹掉已经发生的用量。
     const metered: ReviewModelPort = {
       id: port.id, model: port.model,
       generate: async (request, options) => {
+        await verifyPlan();
+        reviewConditions ??= sha256Hex(JSON.stringify([port.id, port.model, request.messages[0]?.content]));
         this.checkReviewQuota(await this.quota(), reader.id, chapter.wordCount, estimateTokens);
         const response = await port.generate(request, options);
         const { inputTokens, outputTokens } = response.usage;
@@ -1465,6 +1595,8 @@ export class ReaderService {
       ),
     });
     draftRating.contextId = context;
+    draftRating.precedingContext = snapshot.precedingContext;
+    draftRating.reviewConditions = reviewConditions;
     const nextReviewMemory = advanceReviewMemory(
       reviewMemory,
       generated.draft,
@@ -1477,6 +1609,7 @@ export class ReaderService {
       const latest = await this.getChapter(input.bookId, input.chapterId);
       const profile = await this.requireReader(reader.id);
       const latestReview = await this.getReviewMemory(reader.id, input.bookId);
+      await verifyPlan();
       if (!latest || latest.revision !== chapter.revision || latest.contentHash !== chapter.contentHash ||
           latest.sequenceNumber !== chapter.sequenceNumber ||
           contextId(await this.getBook(input.bookId), chapter.sequenceNumber) !== context ||

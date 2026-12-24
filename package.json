@@ -1,8 +1,8 @@
 {
   "name": "dsh-novel-comment",
-  "version": "0.5.7",
+  "version": "0.6.0",
   "type": "module",
-  "description": "AI 读者：按标签自己找书读、给章节打 1–5 星并写章评/段评，形成独立口味档案与评审链。默认模拟，配置模型端点后才真正调用模型。",
+  "description": "DSH AI 读者插件。邀请多位读者按章试读，查看章评、段评和追读意愿，用修改清单对照改稿前后的反馈。手评无需模型，AI 试读需配置模型。",
   "main": "index.js",
   "exports": {
     ".": "./index.js",

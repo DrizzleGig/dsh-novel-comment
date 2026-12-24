@@ -13,6 +13,8 @@ export {
 } from "./storage.ts";
 export type { StorageFormat } from "./storage.ts";
 export { ReaderService } from "./service.ts";
+export { quoteRange, ratingSource } from "./insights.ts";
+export { compareRevisions, planTrials, runTrialStep } from "./trials.ts";
 export type {
   ReaderServiceOptions,
   CreateReaderInput,
